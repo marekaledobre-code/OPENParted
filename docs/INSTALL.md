@@ -55,4 +55,4 @@ doas install -o root -g wheel -m 755 bin/mkexfatfs bin/mkudffs bin/mkfs.btrfs bi
 
 Install only executables that actually exist. Optional grow tools `resize.f2fs`, `growfs_freebsd` and `resize_netbsd` have the same root-owned device directory rule and can be installed from `bin/` after separate review. External ext and NTFS utilities must be installed as their OpenBSD packages and verified at the paths expected by the application (`/usr/local/sbin/mkfs.ext2`, `mkfs.ext3`, `mkfs.ext4`, `mkntfs` or `mkfs.ntfs`, and the corresponding resize tools). Do not interpret installation as proof that all format or device paths work.
 
-The formatter build scripts and source archives are currently excluded from this Git candidate by `.gitignore`. To reproduce their builds, obtain the separately maintained `experimental/` sources and archives with their license files. A public formatter source bundle is still a release deliverable.
+The public source bundle is in `experimental/`. See its README for pinned upstream sources, archive hashes, port patches and build instructions. The exFAT recipe extracts an OpenBSD package executable; its matching upstream source is linked there.

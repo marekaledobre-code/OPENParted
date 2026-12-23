@@ -1,0 +1,239 @@
+--- a/hfsutils-3.2.6/hformat.c
++++ b/hfsutils-3.2.6/hformat.c
+@@ -170,11 +170,6 @@
+   hfs_vstat(vol, &ent);
+   hfsutil_pinfo(&ent);
+ 
+-  if (hcwd_mounted(ent.name, ent.crdate, path, partno) == -1)
+-    {
+-      perror("Failed to record mount");
+-      result = 1;
+-    }
+ 
+   hfsutil_unmount(vol, &result);
+ 
+--- a/hfsutils-3.2.6/hfsutil.c
++++ b/hfsutils-3.2.6/hfsutil.c
+@@ -126,19 +126,7 @@
+ 
+ 	  bargv0 = list[i].name;
+ 
+-	  if (hcwd_init() == -1)
+-	    {
+-	      perror("Failed to initialize HFS working directories");
+-	      return 1;
+-	    }
+-
+ 	  result = list[i].func(argc, argv);
+-
+-	  if (hcwd_finish() == -1)
+-	    {
+-	      perror("Failed to save working directory state");
+-	      return 1;
+-	    }
+ 
+ 	  return result;
+ 	}
+--- a/f2fs-tools-1.16.0/lib/libf2fs.c
++++ b/f2fs-tools-1.16.0/lib/libf2fs.c
+@@ -962,6 +962,8 @@
+ 	if (c.sparse_mode) {
+ 		dev->total_sectors = c.device_size / dev->sector_size;
+ 	} else if (S_ISREG(stat_buf->st_mode)) {
++		if (c.wanted_sector_size == 4096)
++			dev->sector_size = 4096;
+ 		dev->total_sectors = stat_buf->st_size / dev->sector_size;
+ 	} else if (S_ISBLK(stat_buf->st_mode)) {
+ #ifdef BLKSSZGET
+@@ -977,12 +979,7 @@
+ 			return -1;
+ 		}
+ #else
+-		if (ioctl(fd, BLKGETSIZE, &total_sectors) < 0) {
+-			MSG(0, "\tError: Cannot get the device size\n");
+-			free(stat_buf);
+-			return -1;
+-		}
+-		dev->total_sectors = total_sectors;
++		free(stat_buf); return -1;
+ #endif
+ 		dev->total_sectors /= dev->sector_size;
+ 
+--- a/nilfs-utils-2.2.11/sbin/mkfs/mkfs.c
++++ b/nilfs-utils-2.2.11/sbin/mkfs/mkfs.c
+@@ -481,10 +481,6 @@
+ 	if (fstat(fd, &stat) != 0)
+ 		perr("Cannot stat device (%s)", device);
+ 
+-	if (S_ISBLK(stat.st_mode)) {
+-		if (ioctl(fd, BLKGETSIZE64, &dev_size) != 0)
+-			perr("Error: cannot get device size! (%s)", device);
+-	} else
+ 		dev_size = stat.st_size;
+ 
+ 	di->device = device;
+@@ -600,27 +596,21 @@
+ 	parse_options(argc, argv);
+ 	device = argv[optind];
+ 
+-	if (stat(device, &statbuf) != 0)
++	if (lstat(device, &statbuf) != 0)
+ 		perr("Error: cannot find %s: %s", device, strerror(errno));
+-	else if (!S_ISREG(statbuf.st_mode) && !S_ISBLK(statbuf.st_mode))
+-		perr("Error: device must be a block device or a file");
+-
+-	if (cflag)
+-		disk_scan(device);  /* check the block device */
+-
+-	ret = check_mount(device);
+-	if (ret < 0)
+-		perr("Error checking mount status of %s: %s", device,
+-		     strerror(errno));
+-	if (ret > 0)
+-		perr("Error: %s is currently mounted. You cannot make a filesystem on this device.",
+-		     device);
+-
+-	fd = open(device, O_RDWR);
++	else if (!S_ISREG(statbuf.st_mode) || statbuf.st_nlink != 1 || statbuf.st_uid != getuid() || cflag)
++		perr("fresh sparse image required");
++
++	fd = open(device, O_RDWR | O_NOFOLLOW);
+ 	if (fd < 0)
+ 		perr("Error: cannot open device %s: %s", device,
+ 		     strerror(errno));
+ 
++	unsigned char buf[65536]; ssize_t n;
++	while ((n = read(fd, buf, sizeof buf)) > 0)
++		for (ssize_t i = 0; i < n; i++)
++			if (buf[i]) perr("nonempty image");
++	if (n < 0 || lseek(fd, 0, SEEK_SET) < 0) perr("image read failed");
+ 	check_safety_of_device_overwrite(fd, device);
+ 
+ 	init_disk_layout(di, fd, device);
+--- a/udftools-2.3/mkudffs/options.c
++++ b/udftools-2.3/mkudffs/options.c
+@@ -40,7 +40,6 @@
+ #include <sys/stat.h>
+ #include <sys/types.h>
+ #include <sys/ioctl.h>
+-#include <linux/cdrom.h>
+ 
+ #include "mkudffs.h"
+ #include "defaults.h"
+@@ -737,73 +736,6 @@
+ 
+ 		fd = open(*device, O_RDONLY);
+ 
+-		/* Check if device is optical disc
+-		 * pktcdvd.ko accepts only these ioctls:
+-		 * CDROMEJECT CDROMMULTISESSION CDROMREADTOCENTRY
+-		 * CDROM_LAST_WRITTEN CDROM_SEND_PACKET SCSI_IOCTL_SEND_COMMAND */
+-		if (fd >= 0 && fstat(fd, &st) == 0 && S_ISBLK(st.st_mode) && ioctl(fd, CDROM_LAST_WRITTEN, &last) == 0)
+-		{
+-			struct cdrom_generic_command cgc;
+-			struct request_sense sense;
+-			struct feature_header features;
+-			disc_information discinfo;
+-
+-			memset(&cgc, 0, sizeof(cgc));
+-			memset(&sense, 0, sizeof(sense));
+-			memset(&features, 0, sizeof(features));
+-			cgc.cmd[0] = GPCMD_GET_CONFIGURATION;
+-			cgc.cmd[8] = sizeof(features);
+-			cgc.buffer = (unsigned char *)&features;
+-			cgc.buflen = sizeof(features);
+-			cgc.sense = &sense;
+-			cgc.data_direction = CGC_DATA_READ;
+-			cgc.quiet = 1;
+-			cgc.timeout = 500;
+-
+-			if (ioctl(fd, CDROM_SEND_PACKET, &cgc) == 0)
+-			{
+-				mmc_profile = be16_to_cpu(features.curr_profile);
+-			}
+-			else
+-			{
+-				memset(&cgc, 0, sizeof(cgc));
+-				memset(&sense, 0, sizeof(sense));
+-				memset(&discinfo, 0, sizeof(discinfo));
+-				cgc.cmd[0] = GPCMD_READ_DISC_INFO;
+-				cgc.cmd[8] = sizeof(discinfo.disc_information_length);
+-				cgc.buffer = (unsigned char *)&discinfo.disc_information_length;
+-				cgc.buflen = sizeof(discinfo.disc_information_length);
+-				cgc.sense = &sense;
+-				cgc.data_direction = CGC_DATA_READ;
+-				cgc.quiet = 1;
+-				cgc.timeout = 500;
+-
+-				if (ioctl(fd, CDROM_SEND_PACKET, &cgc) == 0)
+-				{
+-					/* Not all drives have the same disc_info length, so requeue
+-					 * packet with the length the drive tells us it can supply */
+-					cgc.buffer = (unsigned char *)&discinfo;
+-					cgc.buflen = be16_to_cpu(discinfo.disc_information_length) + sizeof(discinfo.disc_information_length);
+-					if (cgc.buflen > sizeof(discinfo))
+-						cgc.buflen = sizeof(discinfo);
+-					cgc.cmd[8] = cgc.buflen;
+-
+-					if (ioctl(fd, CDROM_SEND_PACKET, &cgc) == 0)
+-					{
+-						if (discinfo.erasable) /* Erasable bit set = CD-RW */
+-							mmc_profile = 0x0A;
+-						else if (discinfo.disc_status == 2) /* Complete disc status = CD-ROM */
+-							mmc_profile = 0x08;
+-						else /* All other disc statuses means that medium is recordable = CD-R */
+-							mmc_profile = 0x09;
+-					}
+-				}
+-				else
+-				{
+-					mmc_profile = 0x00; /* Unknown optical disc */
+-				}
+-			}
+-		}
+ 
+ 		if (fd >= 0)
+ 			close(fd);
+--- a/udftools-2.3/mkudffs/mkudffs.c
++++ b/udftools-2.3/mkudffs/mkudffs.c
+@@ -40,7 +40,6 @@
+ #include <sys/time.h>
+ #include <errno.h>
+ #include <sys/ioctl.h>
+-#include <linux/hdreg.h>
+ 
+ #include "mkudffs.h"
+ #include "file.h"
+@@ -614,7 +613,6 @@
+ 	struct mbr old_mbr;
+ 	uint64_t lba_blocks;
+ 	struct stat st;
+-	struct hd_geometry geometry;
+ 	unsigned int heads, sectors;
+ 	struct mbr_partition *mbr_partition;
+ 	unsigned int blkssz = disc->blkssz ? disc->blkssz : 512;
+@@ -643,12 +641,6 @@
+ 
+ 	lba_blocks = ((uint64_t)disc->blocks * disc->blocksize + blkssz - 1) / blkssz;
+ 
+-	if (fd >= 0 && fstat(fd, &st) == 0 && S_ISBLK(st.st_mode) && ioctl(fd, HDIO_GETGEO, &geometry) == 0)
+-	{
+-		heads = geometry.heads;
+-		sectors = geometry.sectors;
+-	}
+-	else
+ 	{
+ 		/* Use LBA-Assist Translation for calculating CHS when disk geometry is not available */
+ 		sectors = 63;
+--- a/udftools-2.3/mkudffs/main.c
++++ b/udftools-2.3/mkudffs/main.c
+@@ -41,9 +41,6 @@
+ #include <limits.h>
+ #include <dirent.h>
+ #include <sys/ioctl.h>
+-#include <linux/fs.h>
+-#include <linux/fd.h>
+-#include <sys/sysmacros.h>
+ 
+ #include "mkudffs.h"
+ #include "defaults.h"

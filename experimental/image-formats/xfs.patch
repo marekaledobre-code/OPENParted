@@ -1,0 +1,590 @@
+--- a/include/xfs.h
++++ b/include/xfs.h
+@@ -5,7 +5,9 @@
+ #ifndef __XFS_H__
+ #define __XFS_H__
+ 
+-#if defined(__linux__)
++#if defined(__OpenBSD__)
++#include <xfs/openbsd.h>
++#elif defined(__linux__)
+ #include <xfs/linux.h>
+ #else
+ # error unknown platform... have fun porting!
+--- a/libfrog/crc32.c
++++ b/libfrog/crc32.c
+@@ -36,7 +36,7 @@
+ #include <stdio.h>
+ #include <sys/types.h>
+ #include <inttypes.h>
+-#include <asm/types.h>
++#include "openbsd.h"
+ #include <sys/time.h>
+ /* For endian conversion routines */
+ #include "xfs_arch.h"
+--- a/libxfs/buf_mem.c
++++ b/libxfs/buf_mem.c
+@@ -258,8 +258,7 @@
+ 	ASSERT(xfs_buftarg_is_mem(bp->b_target));
+ 
+ 	pos = BBTOB(xfs_buf_daddr(bp)) + xf->partition_pos;
+-	fallocate(xf->fcb->fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, pos,
+-			BBTOB(bp->b_length));
++	pm_zero_range(xf->fcb->fd,pos,BBTOB(bp->b_length));
+ }
+ 
+ /*
+--- a/libxfs/libxfs_priv.h
++++ b/libxfs/libxfs_priv.h
+@@ -64,7 +64,6 @@
+ #include "xfs_fs.h"
+ #include "libfrog/crc32c.h"
+ 
+-#include <sys/xattr.h>
+ #ifdef HAVE_GETRANDOM_NONBLOCK
+ #include <sys/random.h>
+ #endif
+--- a/libxfs/rdwr.c
++++ b/libxfs/rdwr.c
+@@ -75,13 +75,6 @@
+ 
+ 	start_offset = LIBXFS_BBTOOFF64(start);
+ 
+-	/* try to use special zeroing methods, fall back to writes if needed */
+-	len_bytes = LIBXFS_BBTOOFF64(len);
+-	error = fallocate(fd, FALLOC_FL_ZERO_RANGE, start_offset, len_bytes);
+-	if (!error) {
+-		xfs_buftarg_trip_write(btp);
+-		return 0;
+-	}
+ 
+ 	zsize = min(BDSTRAT_SIZE, BBTOB(len));
+ 	if ((z = memalign(libxfs_device_alignment(), zsize)) == NULL) {
+--- a/libxfs/topology.c
++++ b/libxfs/topology.c
+@@ -6,7 +6,6 @@
+ 
+ #include "libxfs_priv.h"
+ #include "libxcmd.h"
+-#include <blkid/blkid.h>
+ #include "xfs_multidisk.h"
+ #include "libfrog/platform.h"
+ 
+@@ -140,141 +139,20 @@
+ check_overwrite(
+ 	const char	*device)
+ {
+-	const char	*type;
+-	blkid_probe	pr = NULL;
+-	int		ret;
+-	int		fd;
+-	long long	size;
+-	int		bsz;
+-
+-	if (!device || !*device)
+-		return 0;
+-
+-	ret = -1; /* will reset on success of all setup calls */
+-
+-	fd = open(device, O_RDONLY);
+-	if (fd < 0)
+-		goto out;
+-	platform_findsizes((char *)device, fd, &size, &bsz);
++	struct stat st;
++	unsigned char buf[65536];
++	int fd = open(device, O_RDONLY | O_NOFOLLOW);
++	if (fd < 0) return -1;
++	int result = -1;
++	if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_nlink != 1) goto out;
++	ssize_t n;
++	while ((n = read(fd, buf, sizeof buf)) > 0)
++		for (ssize_t i = 0; i < n; i++)
++			if (buf[i]) { result = 1; goto out; }
++	if (n == 0) result = 0;
++out:
+ 	close(fd);
+-
+-	/* nothing to overwrite on a 0-length device */
+-	if (size == 0) {
+-		ret = 0;
+-		goto out;
+-	}
+-
+-	pr = blkid_new_probe_from_filename(device);
+-	if (!pr)
+-		goto out;
+-
+-	ret = blkid_probe_enable_partitions(pr, 1);
+-	if (ret < 0)
+-		goto out;
+-
+-	ret = blkid_do_fullprobe(pr);
+-	if (ret < 0)
+-		goto out;
+-
+-	/*
+-	 * Blkid returns 1 for nothing found and 0 when it finds a signature,
+-	 * but we want the exact opposite, so reverse the return value here.
+-	 *
+-	 * In addition print some useful diagnostics about what actually is
+-	 * on the device.
+-	 */
+-	if (ret) {
+-		ret = 0;
+-		goto out;
+-	}
+-
+-	if (!blkid_probe_lookup_value(pr, "TYPE", &type, NULL)) {
+-		fprintf(stderr,
+-			_("%s: %s appears to contain an existing "
+-			"filesystem (%s).\n"), progname, device, type);
+-	} else if (!blkid_probe_lookup_value(pr, "PTTYPE", &type, NULL)) {
+-		fprintf(stderr,
+-			_("%s: %s appears to contain a partition "
+-			"table (%s).\n"), progname, device, type);
+-	} else {
+-		fprintf(stderr,
+-			_("%s: %s appears to contain something weird "
+-			"according to blkid\n"), progname, device);
+-	}
+-	ret = 1;
+-out:
+-	if (pr)
+-		blkid_free_probe(pr);
+-	if (ret == -1)
+-		fprintf(stderr,
+-			_("%s: probe of %s failed, cannot detect "
+-			  "existing filesystem.\n"), progname, device);
+-	return ret;
+-}
+-
+-static void
+-blkid_get_topology(
+-	const char		*device,
+-	struct device_topology	*dt,
+-	int			force_overwrite)
+-{
+-	blkid_topology tp;
+-	blkid_probe pr;
+-
+-	pr = blkid_new_probe_from_filename(device);
+-	if (!pr)
+-		return;
+-
+-	tp = blkid_probe_get_topology(pr);
+-	if (!tp)
+-		goto out_free_probe;
+-
+-	dt->logical_sector_size = blkid_topology_get_logical_sector_size(tp);
+-	dt->physical_sector_size = blkid_topology_get_physical_sector_size(tp);
+-	dt->sunit = blkid_topology_get_minimum_io_size(tp);
+-	dt->swidth = blkid_topology_get_optimal_io_size(tp);
+-
+-	/*
+-	 * If the reported values are the same as the physical sector size
+-	 * do not bother to report anything.  It will only cause warnings
+-	 * if people specify larger stripe units or widths manually.
+-	 */
+-	if (dt->sunit == dt->physical_sector_size ||
+-	    dt->swidth == dt->physical_sector_size) {
+-		dt->sunit = 0;
+-		dt->swidth = 0;
+-	}
+-
+-	/*
+-	 * Blkid reports the information in terms of bytes, but we want it in
+-	 * terms of 512 bytes blocks (only to convert it to bytes later..)
+-	 */
+-	dt->sunit >>= 9;
+-	dt->swidth >>= 9;
+-
+-	if (blkid_topology_get_alignment_offset(tp) != 0) {
+-		fprintf(stderr,
+-			_("warning: device is not properly aligned %s\n"),
+-			device);
+-
+-		if (!force_overwrite) {
+-			fprintf(stderr,
+-				_("Use -f to force usage of a misaligned device\n"));
+-
+-			exit(EXIT_FAILURE);
+-		}
+-		/* Do not use physical sector size if the device is misaligned */
+-		dt->physical_sector_size = dt->logical_sector_size;
+-	}
+-
+-	blkid_free_probe(pr);
+-	return;
+-
+-out_free_probe:
+-	blkid_free_probe(pr);
+-	fprintf(stderr,
+-		_("warning: unable to probe device topology for device %s\n"),
+-		device);
++	return result;
+ }
+ 
+ static void
+@@ -314,7 +192,7 @@
+ 			dt->logical_sector_size = BBSIZE;
+ 		}
+ 	} else {
+-		blkid_get_topology(dev->name, dt, force_overwrite);
++		errx(1, "regular images only");
+ 	}
+ 
+ 	ASSERT(dt->logical_sector_size);
+--- a/libxfs/xfile.c
++++ b/libxfs/xfile.c
+@@ -6,7 +6,6 @@
+ #include "libxfs_priv.h"
+ #include "libxfs.h"
+ #include "libxfs/xfile.h"
+-#include <linux/memfd.h>
+ #include <sys/mman.h>
+ #ifndef HAVE_MEMFD_CREATE
+ #include <sys/syscall.h>
+@@ -30,86 +29,11 @@
+  * management; file locks are not taken.
+  */
+ 
+-/*
+- * Starting with Linux 6.3, there's a new MFD_NOEXEC_SEAL flag that disables
+- * the longstanding memfd behavior that files are created with the executable
+- * bit set, and seals the file against it being turned back on.
+- */
+-#ifndef MFD_NOEXEC_SEAL
+-# define MFD_NOEXEC_SEAL	(0x0008U)
+-#endif
+-
+-/*
+- * The memfd_create system call was added to kernel 3.17 (2014), but
+- * its corresponding glibc wrapper was only added in glibc 2.27
+- * (2018).  In case a libc is not providing the wrapper, we provide
+- * one here.
+- */
+-#ifndef HAVE_MEMFD_CREATE
+-static int memfd_create(const char *name, unsigned int flags)
+-{
+-	return syscall(SYS_memfd_create, name, flags);
+-}
+-#endif
+-
+-/*
+- * Open a memory-backed fd to back an xfile.  We require close-on-exec here,
+- * because these memfd files function as windowed RAM and hence should never
+- * be shared with other processes.
+- */
+-static int
+-xfile_create_fd(
+-	const char		*description)
+-{
+-	int			fd = -1;
+-	int			ret;
+-
+-	/*
+-	 * memfd_create was added to kernel 3.17 (2014).  MFD_NOEXEC_SEAL
+-	 * causes -EINVAL on old kernels, so fall back to omitting it so that
+-	 * new xfs_repair can run on an older recovery cd kernel.
+-	 */
+-	fd = memfd_create(description, MFD_CLOEXEC | MFD_NOEXEC_SEAL);
+-	if (fd >= 0)
+-		goto got_fd;
+-	fd = memfd_create(description, MFD_CLOEXEC);
+-	if (fd >= 0)
+-		goto got_fd;
+-
+-	/*
+-	 * O_TMPFILE exists as of kernel 3.11 (2013), which means that if we
+-	 * find it, we're pretty safe in assuming O_CLOEXEC exists too.
+-	 */
+-	fd = open("/dev/shm", O_TMPFILE | O_CLOEXEC | O_RDWR, 0600);
+-	if (fd >= 0)
+-		goto got_fd;
+-
+-	fd = open("/tmp", O_TMPFILE | O_CLOEXEC | O_RDWR, 0600);
+-	if (fd >= 0)
+-		goto got_fd;
+-
+-	/*
+-	 * mkostemp exists as of glibc 2.7 (2007) and O_CLOEXEC exists as of
+-	 * kernel 2.6.23 (2007).
+-	 */
+-	fd = mkostemp("libxfsXXXXXX", O_CLOEXEC);
+-	if (fd >= 0)
+-		goto got_fd;
+-
+-	if (!errno)
+-		errno = EOPNOTSUPP;
+-	return -1;
+-got_fd:
+-	/*
+-	 * Turn off mode bits we don't want -- group members and others should
+-	 * not have access to the xfile, nor it be executable.  memfds are
+-	 * created with mode 0777, but we'll be careful just in case the other
+-	 * implementations fail to set 0600.
+-	 */
+-	ret = fchmod(fd, 0600);
+-	if (ret)
+-		perror("disabling xfile executable bit");
+-
++static int xfile_create_fd(const char *desc) {
++	char path[]="/tmp/xfile.XXXXXXXX";
++	int fd=mkstemp(path);
++	if (fd<0) return -errno;
++	if (unlink(path) || fcntl(fd,F_SETFD,FD_CLOEXEC)) { close(fd); return -errno; }
+ 	return fd;
+ }
+ 
+@@ -368,26 +292,7 @@
+ 	loff_t			hole_pos;
+ 	unsigned long long	bytes = 0;
+ 
+-	data_pos = lseek(xf->fcb->fd, data_pos, SEEK_DATA);
+-	while (data_pos >= 0 && data_pos < stop_pos) {
+-		hole_pos = lseek(xf->fcb->fd, data_pos, SEEK_HOLE);
+-		if (hole_pos < 0) {
+-			/* save error, break */
+-			data_pos = hole_pos;
+-			break;
+-		}
+-		if (hole_pos >= stop_pos) {
+-			bytes += stop_pos - data_pos;
+-			return bytes;
+-		}
+-		bytes += hole_pos - data_pos;
+-
+-		data_pos = lseek(xf->fcb->fd, hole_pos, SEEK_DATA);
+-	}
+-	if (data_pos < 0 && errno != ENXIO)
+-		return xf->maxbytes;
+-
+-	return bytes;
++	return xf->maxbytes;
+ }
+ 
+ /* Compute the number of bytes used by a xfile. */
+@@ -415,6 +320,5 @@
+ 	loff_t			pos,
+ 	unsigned long long	count)
+ {
+-	fallocate(xf->fcb->fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+-			pos, count);
+-}
++	pm_zero_range(xf->fcb->fd,pos,count);
++}
+--- a/mkfs/proto.c
++++ b/mkfs/proto.c
+@@ -1,3 +1,4 @@
++#define _BSD_SOURCE
+ // SPDX-License-Identifier: GPL-2.0
+ /*
+  * Copyright (c) 2000-2001,2005 Silicon Graphics, Inc.
+@@ -6,8 +7,6 @@
+ 
+ #include "libxfs.h"
+ #include <sys/stat.h>
+-#include <sys/xattr.h>
+-#include <linux/xattr.h>
+ #include "libfrog/convert.h"
+ #include "proto.h"
+ 
+@@ -20,7 +19,7 @@
+ static void rsvfile(xfs_mount_t *mp, xfs_inode_t *ip, long long len);
+ static int newregfile(char **pp, char **fname);
+ static void rtinit(xfs_mount_t *mp);
+-static long filesize(int fd);
++static off_t filesize(int fd);
+ static int slashes_are_spaces;
+ 
+ /*
+@@ -323,26 +322,7 @@
+ 	if (!S_ISREG(statbuf.st_mode))
+ 		return;
+ 
+-	data_pos = lseek(fd, 0, SEEK_DATA);
+-	while (data_pos >= 0) {
+-		off_t		hole_pos;
+-
+-		hole_pos = lseek(fd, data_pos, SEEK_HOLE);
+-		if (hole_pos < 0) {
+-			/* save error, break */
+-			data_pos = hole_pos;
+-			break;
+-		}
+-		if (hole_pos <= data_pos) {
+-			/* shouldn't happen??? */
+-			break;
+-		}
+-
+-		writefile_range(ip, fname, fd, data_pos, hole_pos - data_pos);
+-		data_pos = lseek(fd, hole_pos, SEEK_DATA);
+-	}
+-	if (data_pos < 0 && errno != ENXIO)
+-		fail(_("error finding file data to import"), errno);
++	writefile_range(ip, fname, fd, 0, statbuf.st_size);
+ 
+ 	/* extend EOF only after writing all the file data */
+ 	error = -libxfs_trans_alloc_inode(ip, &M_RES(mp)->tr_ichange, 0, 0,
+@@ -359,94 +339,12 @@
+ }
+ 
+ static void
+-writeattr(
+-	struct xfs_inode	*ip,
+-	const char		*fname,
+-	int			fd,
+-	const char		*attrname,
+-	char			*valuebuf,
+-	size_t			valuelen)
+-{
+-	struct xfs_da_args	args = {
+-		.dp		= ip,
+-		.geo		= ip->i_mount->m_attr_geo,
+-		.owner		= ip->i_ino,
+-		.whichfork	= XFS_ATTR_FORK,
+-		.op_flags	= XFS_DA_OP_OKNOENT,
+-		.value		= valuebuf,
+-	};
+-	ssize_t			ret;
+-	int			error;
+-
+-	ret = fgetxattr(fd, attrname, valuebuf, valuelen);
+-	if (ret < 0) {
+-		if (errno == EOPNOTSUPP)
+-			return;
+-		fail(_("error collecting xattr value"), errno);
+-	}
+-	if (ret == 0)
+-		return;
+-
+-	if (!strncmp(attrname, XATTR_TRUSTED_PREFIX, XATTR_TRUSTED_PREFIX_LEN)) {
+-		args.name = (unsigned char *)attrname + XATTR_TRUSTED_PREFIX_LEN;
+-		args.attr_filter = LIBXFS_ATTR_ROOT;
+-	} else if (!strncmp(attrname, XATTR_SECURITY_PREFIX, XATTR_SECURITY_PREFIX_LEN)) {
+-		args.name = (unsigned char *)attrname + XATTR_SECURITY_PREFIX_LEN;
+-		args.attr_filter = LIBXFS_ATTR_SECURE;
+-	} else if (!strncmp(attrname, XATTR_USER_PREFIX, XATTR_USER_PREFIX_LEN)) {
+-		args.name = (unsigned char *)attrname + XATTR_USER_PREFIX_LEN;
+-		args.attr_filter = 0;
+-	} else {
+-		args.name = (unsigned char *)attrname;
+-		args.attr_filter = 0;
+-	}
+-	args.namelen = strlen((char *)args.name);
+-
+-	args.valuelen = ret;
+-	libxfs_attr_sethash(&args);
+-
+-	error = -libxfs_attr_set(&args, XFS_ATTRUPDATE_UPSERT, false);
+-	if (error)
+-		fail(_("setting xattr value"), error);
+-}
+-
+-static void
+ writeattrs(
+ 	struct xfs_inode	*ip,
+ 	const char		*fname,
+ 	int			fd)
+ {
+-	char			*namebuf, *p, *end;
+-	char			*valuebuf = NULL;
+-	ssize_t			ret;
+-
+-	namebuf = malloc(XATTR_LIST_MAX);
+-	if (!namebuf)
+-		fail(_("error allocating xattr name buffer"), errno);
+-
+-	ret = flistxattr(fd, namebuf, XATTR_LIST_MAX);
+-	if (ret < 0) {
+-		if (errno == EOPNOTSUPP)
+-			goto out_namebuf;
+-		fail(_("error collecting xattr names"), errno);
+-	}
+-
+-	p = namebuf;
+-	end = namebuf + ret;
+-	for (p = namebuf; p < end; p += strlen(p) + 1) {
+-		if (!valuebuf) {
+-			valuebuf = malloc(ATTR_MAX_VALUELEN);
+-			if (!valuebuf)
+-				fail(_("error allocating xattr value buffer"),
+-						errno);
+-		}
+-
+-		writeattr(ip, fname, fd, p, valuebuf, ATTR_MAX_VALUELEN);
+-	}
+-
+-	free(valuebuf);
+-out_namebuf:
+-	free(namebuf);
++	fail("xattr import unsupported", EOPNOTSUPP);
+ }
+ 
+ static int
+--- a/mkfs/xfs_mkfs.c
++++ b/mkfs/xfs_mkfs.c
+@@ -3467,14 +3467,7 @@
+ ddev_is_solidstate(
+ 	struct libxfs_init	*xi)
+ {
+-	unsigned short		rotational = 1;
+-	int			error;
+-
+-	error = ioctl(xi->data.fd, BLKROTATIONAL, &rotational);
+-	if (error)
+-		return false;
+-
+-	return rotational == 0;
++	return false; /* regular image: no rotational hint */
+ }
+ 
+ static void
+@@ -3799,14 +3792,7 @@
+ rtdev_is_solidstate(
+ 	struct libxfs_init	*xi)
+ {
+-	unsigned short		rotational = 1;
+-	int			error;
+-
+-	error = ioctl(xi->rt.fd, BLKROTATIONAL, &rotational);
+-	if (error)
+-		return false;
+-
+-	return rotational == 0;
++	return false; /* regular image: no rotational hint */
+ }
+ 
+ static void
+@@ -5086,6 +5072,13 @@
+ 	struct list_head	buffer_list;
+ 	int			error;
+ 
++	struct stat image;
++	if (argc != 5 || strcmp(argv[1], "-K") || strcmp(argv[2], "-s") ||
++	    (strcmp(argv[3], "size=512") && strcmp(argv[3], "size=4096")) ||
++	    argv[4][0] != '/' || lstat(argv[4], &image) || !S_ISREG(image.st_mode) ||
++	    image.st_nlink != 1 || image.st_uid != getuid() ||
++	    image.st_size < 300LL * 1024 * 1024 || image.st_size % 4096)
++		errx(1, "private regular image required");
+ 	platform_uuid_generate(&cli.uuid);
+ 	progname = basename(argv[0]);
+ 	setlocale(LC_ALL, "");
+--- a/configure
++++ b/configure
+@@ -21395,14 +21395,7 @@
+ 
+ fi
+ 
+-  if test $ac_cv_func_blkid_probe_get_topology = yes; then
+-    libblkid="-lblkid"
+-  else
+-    echo
+-    echo 'FATAL ERROR: could not find a valid BLKID header.'
+-    echo 'Install the Block device ID development package.'
+-    exit 1
+-  fi
++  libblkid=""
+ 
+ 
+  { printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking if C compiler supports zeroing automatic vars" >&5

@@ -7,7 +7,6 @@
 /repair-work/
 /usb-backup/
 /backup-*/
-/experimental/
 *.o
 *.a
 *.so
@@ -54,3 +53,7 @@ id_*
 /tests/__pycache__/
 /tests/bench_move_vnd
 /tests/disklabel_move_plan
+
+# Small source archives assembled from FreeBSD/NetBSD are part of the port source bundle.
+!/experimental/image-formats/FreeBSD.tar.gz
+!/experimental/image-formats/NetBSD.tar.gz

@@ -1,0 +1,3 @@
+#!/bin/sh
+set -e
+cc -D__BYTE_ORDER=BYTE_ORDER -D__BIG_ENDIAN=BIG_ENDIAN -D__LITTLE_ENDIAN=LITTLE_ENDIAN -O1 -ffunction-sections -fdata-sections -I../xdeps/include -I../inih-r59 -I/usr/local/include -Iinclude -Ilibxfs -I. -D_LGPL_SOURCE -DHAVE_LIBURCU_ATOMIC64 -DOVERRIDE_SYSTEM_STATX -DNDEBUG -DVERSION='"6.13.0"' -DPACKAGE='"xfsprogs"' -DLOCALEDIR='"/usr/local/share/locale"' -funsigned-char -c "$1" -o "${1%.c}.o"

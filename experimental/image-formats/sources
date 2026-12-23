@@ -1,0 +1,6 @@
+bc9d22d6d252b920ec9cdf18e00b7655a6189b3f34f42e58d5bb152957289840 hfsutils_3.2.6.gz https://deb.debian.org/debian/pool/main/h/hfsutils/hfsutils_3.2.6.orig.tar.gz
+b01b203a97f9a3bf36a027c13ddfc59292730552e62722d690d33bd5c24f5497 hfsprogs_540.1.linux3.gz https://deb.debian.org/debian/pool/main/h/hfsprogs/hfsprogs_540.1.linux3.orig.tar.gz
+fe25b17422f278e5fc0c6ae9977d814fe3122b5bc82dd92a58296fad57263d9c f2.xz https://deb.debian.org/debian/pool/main/f/f2fs-tools/f2fs-tools_1.16.0.orig.tar.xz
+6eb726f357381646354dcec09c944ec20fcba918faa23ba1bd0499e6847ca3dd nilfs-tools_2.2.11.xz https://deb.debian.org/debian/pool/main/n/nilfs-tools/nilfs-tools_2.2.11.orig.tar.xz
+750dcf5c797765eb42265e0a56d1a99f97f94b7f6f4534263a5410503f0caf59 udftools_2.3.gz https://deb.debian.org/debian/pool/main/u/udftools/udftools_2.3.orig.tar.gz
+367b6961f39158cd4e84b157078bb43c1bf8da8ba06274e00372062dd236b996 exfat.tgz https://cdn.openbsd.org/pub/OpenBSD/8.0/packages/amd64/exfat-fuse-1.4.0.tgz
