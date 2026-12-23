@@ -77,3 +77,14 @@ kandydującą bez zastępowania programu użytkownika. `PM_SELFTEST_RESIZE=1`
 w trybie `--image ... --self-test` otwiera prawdziwy dialog, sprawdza stan
 początkowy, dostępność wzrostu FS i anulowanie bez zmiany kolejki.
 `PM_SELFTEST_RESIZE_SCREENSHOT=/bezwzględna/ścieżka.png` zapisuje zrzut dialogu.
+
+## Physical sd1 test reported by the user, 2026-12-23
+
+The user personally reports completing CREATE, DELETE and FORMAT on physical
+`sd1`; MOVE at 27–29 MB/s; SHRINK of FFS and ext4; GROW of ext4 from 102
+to 150 GiB; and CREATE plus FORMAT of a second OpenBSD disklabel partition.
+This is user-reported physical-device evidence, distinct from the older
+read-only PQI rehearsal and from automated image/`vnd` tests. The statement
+does not identify every formatter or file-system variant, and this release
+does not claim that all formats were physically verified. No raw log or
+independent reproduction is included with this report.

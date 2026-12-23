@@ -1,7 +1,24 @@
-# License review for the 0.4 candidate
+# License and attribution inventory
 
-The original `src/`, `include/`, `tests/` and build files contain no repository-level LICENSE or COPYING file, and a scan found no consistent per-file license grant. Some experimental documentation calls the project ISC-licensed, but that statement alone does not establish permission from all contributors. The copyright holders must confirm the grant and add its text before publication.
+OPENParted is an independent open-source project for OpenBSD. It is not an official OpenBSD project. The original application code in `src/`, `include/`, `tests/` and its build files is offered under the ISC license in [LICENSE](LICENSE), using `/usr/share/misc/license.template`. The collective copyright line does not replace existing author notices. Keep every upstream notice and license with its corresponding source and binary distribution.
 
-The optional ported tools under `experimental/` are excluded from the Git source checkpoint and release candidate. They include upstream projects with distinct licenses. The Btrfs port documents GPL-2.0-only and bundled libbtrfsutil LGPL-2.1-or-later. The image-formats port contains GPL-2.0 and LGPL-2.1 SPDX headers and other upstream archives. These examples do not cover every tool. Review each upstream package, patch, notice and source offer separately before distributing any corresponding executable.
+| Component | Origin and license evidence | Distribution note |
+| --- | --- | --- |
+| OpenBSD base tools (`makefs`, `newfs`, `newfs_msdos`, `growfs`, `disklabel`, `fdisk`, `doas`) | OpenBSD base system, per-file ISC/BSD-style notices | System dependencies; not bundled |
+| GTK 3 / GLib | LGPL-2.1-or-later, upstream package licenses | Dynamically linked system packages |
+| Cairo | LGPL-2.1-or-later or MPL-1.1 | Dynamically linked system package |
+| exfat-fuse 1.4.0 (`mkexfatfs`) | GPL-2.0-or-later; inspect package source and notices for bundled parts | Separate executable |
+| hfsutils 3.2.6 (`hformat`) | GPL-2.0-or-later, upstream `COPYING` and source notices | Separate executable |
+| hfsprogs 540.1.linux3 (`newfs_hfs`) | Apple Public Source License 2.0; upstream source headers and notices; bundled BlocksRunTime has its own license | Separate executable; retain Apple and BlocksRunTime notices |
+| f2fs-tools 1.16.0 (`mkfs.f2fs`) | GPL-2.0-only; selected headers dual-licensed under LGPL-2.1, upstream `COPYING` | Separate executable |
+| nilfs-utils 2.2.11 (`mkfs.nilfs2`) | GPL-2.0-only; lib/nilfs under LGPL-2.1, upstream `COPYING` | Separate executable |
+| udftools 2.3 (`mkudffs`) | GPL-2.0-or-later, upstream `COPYING` and file notices | Separate executable |
+| btrfs-progs 7.1 (`mkfs.btrfs`) | GPL-2.0-only; libbtrfsutil LGPL-2.1-or-later, port README and source notices | Separate executable; image-only port |
+| xfsprogs 6.13.0 (`mkfs.xfs`) | GPL-2.0-or-later for formatter, with per-file LGPL and other licenses under upstream `LICENSES/` | Separate executable; inspect linked libfrog and notices |
+| FreeBSD 14.3 `newfs` port | FreeBSD source, BSD licenses and per-file notices; includes a CRC32C object from xfsprogs | Preserve FreeBSD and xfsprogs notices |
+| NetBSD 10 `newfs` port | NetBSD source, BSD licenses and per-file notices | Preserve NetBSD notices |
+| inih r59 (XFS build dependency) | BSD 3-Clause, upstream `LICENSE.txt` | Build dependency |
+| userspace-rcu 0.15.2 (XFS build dependency) | LGPL-2.1-or-later library; per-file SPDX tags and `LICENSE.md` | Preserve notices if linked into binary |
+| e2fsprogs / ntfs-3g tools, where installed | Separate third-party packages; check their exact installed package license files | Optional external dependencies, not bundled |
 
-The existing `bin/` directory contains locally built third-party formatter/resizer executables. It is ignored and must not be copied into a public release until this review is complete. OpenBSD system tools and installed packages are external dependencies, not included artifacts.
+The local port scripts and patches are under `experimental/`; their upstream archives and license files remain separate. This Git release candidate excludes `experimental/`, `build/` and `bin/`. Do not redistribute locally built port binaries without the corresponding upstream sources, patches, author notices, license texts and build instructions. Licenses can differ by file; the table identifies the main program terms and does not supersede file headers.
