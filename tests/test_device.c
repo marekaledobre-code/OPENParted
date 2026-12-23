@@ -1,0 +1,763 @@
+/*
+ * test_device.c - testy backendu urządzeń (0.3).
+ *
+ * Nie wykonuje żadnego zapisu na urządzenie. Sprawdza plan, mount,
+ * odmowę euid!=0, ścieżki planu, doas -C/-n oraz walidację formatowania
+ * partycji disklabel.
+ */
+#include "pm_device.h"
+#include "pm_identity.h"
+#include "pm_image.h"
+#include "pm_model.h"
+#include "pm_ops.h"
+
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static int checks;
+static int failures;
+
+static void
+check(int cond, const char *msg)
+{
+	checks++;
+	if (cond) {
+		printf("DEV OK   %s\n", msg);
+	} else {
+		printf("DEV FAIL %s\n", msg);
+		failures++;
+	}
+}
+
+static int
+run_capture(char *const argv[], char *out, size_t outlen, int *status)
+{
+	int pipefd[2];
+	pid_t pid;
+	size_t used = 0;
+	int st;
+
+	out[0] = '\0';
+	if (pipe(pipefd) != 0)
+		return -1;
+	pid = fork();
+	if (pid < 0)
+		return -1;
+	if (pid == 0) {
+		close(pipefd[0]);
+		dup2(pipefd[1], STDERR_FILENO);
+		dup2(pipefd[1], STDOUT_FILENO);
+		close(pipefd[1]);
+		execv(argv[0], argv);
+		_exit(127);
+	}
+	close(pipefd[1]);
+	while (used + 1 < outlen) {
+		ssize_t n = read(pipefd[0], out + used, outlen - 1 - used);
+
+		if (n <= 0)
+			break;
+		used += (size_t)n;
+	}
+	out[used] = '\0';
+	close(pipefd[0]);
+	if (waitpid(pid, &st, 0) < 0)
+		return -1;
+	*status = WIFEXITED(st) ? WEXITSTATUS(st) : 128;
+	return 0;
+}
+
+static void
+make_disk(PmDisk *d, const char *name)
+{
+	PmPartition *p, *c;
+
+	memset(d, 0, sizeof *d);
+	snprintf(d->name, sizeof d->name, "%s", name);
+	d->scheme = PM_SCHEME_GPT;
+	d->sector_size = 512;
+	d->total_sectors = 200000;
+	d->size = d->total_sectors * 512;
+	d->size_known = 1;
+	d->first_usable_lba = 34;
+	d->last_usable_lba = 199966;
+	d->gpt_entry_count = 128;
+	d->gpt_entry_size = 128;
+	p = pm_disk_add_part(d, PM_KIND_GPT);
+	snprintf(p->id, sizeof p->id, "GPT 1");
+	snprintf(p->type, sizeof p->type, "OpenBSD");
+	p->index = 1;
+	p->sector_size = 512;
+	p->start = 2048ULL * 512;
+	p->size = 40960ULL * 512;
+	p->start_known = 1;
+	p->size_known = 1;
+	p->has_label = 1;
+	c = pm_part_add_child(p, PM_KIND_LABEL);
+	snprintf(c->id, sizeof c->id, "a");
+	snprintf(c->type, sizeof c->type, "disklabel");
+	snprintf(c->fs, sizeof c->fs, "ffs");
+	c->index = 0;
+	c->sector_size = 512;
+	c->start = 4096ULL * 512;
+	c->size = 32768ULL * 512;
+	c->start_known = 1;
+	c->size_known = 1;
+}
+
+static void
+make_plan(PmPlan *plan, PmOpKind kind, const char *target)
+{
+	memset(plan, 0, sizeof *plan);
+	plan->ops[0].kind = kind;
+	plan->ops[0].level = PM_KIND_LABEL;
+	if (target != NULL)
+		snprintf(plan->ops[0].target_id,
+		    sizeof plan->ops[0].target_id, "%s", target);
+	plan->count = 1;
+}
+
+/*
+ * Docelowy układ PQI: rozwiązanie liter urządzenia po zapisie.
+ * Model z kolejki ma partycję disklabel o id "a"; model odczytany
+ * z urządzenia ma id "sd1a". Backend musi znaleźć obie litery
+ * (a dla FFS i i dla aliasu FAT32) po geometrii.
+ */
+static void
+check_pqi_letters(void)
+{
+	const char *fdisk_txt =
+	    "Disk: sd1\tgeometry: 245/255/63 [3948544 Sectors]\n"
+	    "Offset: 0\tSignature: 0xAA55\n"
+	    "            Starting         Ending         LBA Info:\n"
+	    " #: id      C   H  S -      C   H  S [       start:        size ]\n"
+	    "------------------------------------------------------------------------\n"
+	    " 0: A6      0   2  1 -    130 221 63 [        2048:     1048576 ] OpenBSD\n"
+	    " 1: 0C    130 222  1 -    245  84 18 [     1050624:     2897920 ] Win95 FAT32L\n";
+	const char *dl_txt =
+	    "# /dev/rsd1c:\n"
+	    "bytes/sector: 512\n"
+	    "total sectors: 3948544\n"
+	    "16 partitions:\n"
+	    "  a:          1048576             2048  4.2BSD\n"
+	    "  c:          3948544                0  unused\n"
+	    "  i:          2897920          1050624   MSDOS\n";
+	PmDisk target, live;
+	PmPartition *p, *c;
+	char err[512] = "";
+	char letter = '\0';
+
+	/* Model po zapisie (identyfikatory z kolejki). */
+	memset(&target, 0, sizeof target);
+	snprintf(target.name, sizeof target.name, "sd1");
+	target.scheme = PM_SCHEME_MBR;
+	target.sector_size = 512;
+	target.total_sectors = 3948544;
+	target.size = 3948544ULL * 512;
+	target.size_known = 1;
+	target.first_usable_lba = 2048;
+	target.last_usable_lba = 3948543;
+	p = pm_disk_add_part(&target, PM_KIND_MBR);
+	snprintf(p->id, sizeof p->id, "MBR 0");
+	snprintf(p->type, sizeof p->type, "OpenBSD");
+	p->mbr_type = 0xA6;
+	p->index = 0;
+	p->sector_size = 512;
+	p->start = 2048ULL * 512;
+	p->size = 1048576ULL * 512;
+	p->start_known = 1;
+	p->size_known = 1;
+	p->has_label = 1;
+	c = pm_part_add_child(p, PM_KIND_LABEL);
+	snprintf(c->id, sizeof c->id, "a");
+	snprintf(c->fs, sizeof c->fs, "ffs");
+	c->index = 0;
+	c->sector_size = 512;
+	c->start = 2048ULL * 512;
+	c->size = 1048576ULL * 512;
+	c->start_known = 1;
+	c->size_known = 1;
+	p = pm_disk_add_part(&target, PM_KIND_MBR);
+	snprintf(p->id, sizeof p->id, "MBR 1");
+	snprintf(p->type, sizeof p->type, "FAT32");
+	snprintf(p->fs, sizeof p->fs, "FAT32");
+	p->mbr_type = 0x0C;
+	p->index = 1;
+	p->sector_size = 512;
+	p->start = 1050624ULL * 512;
+	p->size = 2897920ULL * 512;
+	p->start_known = 1;
+	p->size_known = 1;
+
+	/* Model odczytany z urządzenia (id "sd1a", alias "i"). */
+	memset(&live, 0, sizeof live);
+	snprintf(live.name, sizeof live.name, "sd1");
+	live.sector_size = 512;
+	check(pm_parse_fdisk(fdisk_txt, &live, err, sizeof err) == 2,
+	    "PQI: fdisk docelowego układu");
+	check(pm_parse_disklabel(dl_txt, &live, err, sizeof err) == 2,
+	    "PQI: disklabel z wpisem aliasu i");
+	(void)pm_attach_disklabel(&live);
+	pm_disk_finalize_geometry(&live);
+	check(live.part_count == 2 && live.parts[0].child_count == 1 &&
+	    strcmp(live.parts[0].children[0].id, "sd1a") == 0,
+	    "PQI: etykieta urządzenia ma id sd1a (inny niż a)");
+	check(live.part_count == 2 &&
+	    pm_partition_device_letter(&live.parts[1]) == 'i',
+	    "PQI: alias FAT32 ma literę i");
+
+	check(pm_device_resolve_letter(&live, &target.parts[0].children[0],
+	    &letter, err, sizeof err) == 0 && letter == 'a',
+	    "PQI: rozwiązano literę a mimo id sd1a");
+	check(pm_device_resolve_letter(&live, &target.parts[1], &letter,
+	    err, sizeof err) == 0 && letter == 'i',
+	    "PQI: rozwiązano literę i dla FAT32 po geometrii");
+
+	pm_disk_free(&target);
+	pm_disk_free(&live);
+}
+
+
+/*
+ * K-02: tozsamosc nosnika musi byc liczona z zawartosci, byc powtarzalna
+ * i zmieniac sie po zmianie danych. Model bez DUID/GUID jest niejednoznaczny.
+ */
+static void
+identity_tests(void)
+{
+	unsigned char d[32];
+	char hex[65], id1[65], id2[65], id3[65];
+	char err[128];
+	char path[] = "/tmp/pmid.XXXXXX";
+	static const char zeros[65] =
+	    "0000000000000000000000000000000000000000000000000000000000000000";
+	PmDisk disk;
+	int fd;
+	uint64_t total = 2ULL * 1024 * 1024;
+
+	/* SHA-256: wektor FIPS 180-4 dla "abc". */
+	pm_sha256("abc", 3, d);
+	pm_sha256_hex(d, hex, sizeof hex);
+	check(strcmp(hex,
+	    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+	    == 0, "SHA-256 zgodny z wektorem FIPS");
+	check(pm_identity_valid(hex), "tozsamosc 64 hex jest poprawna");
+	check(!pm_identity_valid("abc") && !pm_identity_valid(zeros + 1),
+	    "odrzucono nieprawidlowa dlugosc tozsamosci");
+	check(pm_identity_equal(hex, hex), "rowne tozsamosci sa rowne");
+	check(!pm_identity_equal(hex, zeros),
+	    "rozne tozsamosci nie sa rowne");
+
+	fd = mkstemp(path);
+	check(fd >= 0, "utworzono plik testowy tozsamosci");
+	if (fd >= 0) {
+		unsigned char mbr[512];
+
+		memset(mbr, 0, sizeof mbr);
+		mbr[510] = 0x55;
+		mbr[511] = 0xaa;
+		check(ftruncate(fd, (off_t)total) == 0, "rozmiar pliku testowego");
+		check(pwrite(fd, mbr, sizeof mbr, 0) == (ssize_t)sizeof mbr,
+		    "zapisano sektor 0");
+		/* Regresja: granice sprawdza pełny sektor, nie 1 bajt raw c. */
+		check(pm_identity_check_capacity_fd(fd, total, 512,
+		    err, sizeof err) == 0,
+		    "pojemnosc MBR potwierdzona na granicy sektorow");
+		check(pm_identity_check_capacity_fd(fd, total + 512, 512,
+		    err, sizeof err) != 0 &&
+		    strstr(err, "mniejszy") != NULL,
+		    "mniejszy nosnik jest odrzucony");
+		check(pm_identity_check_capacity_fd(fd, total - 512, 512,
+		    err, sizeof err) != 0 &&
+		    strstr(err, "większy") != NULL,
+		    "wiekszy nosnik jest odrzucony");
+		check(pm_identity_medium_fd(fd, total, 512, id1, sizeof id1,
+		    err, sizeof err) == 0, "liczenie tozsamosci nosnika");
+		check(pm_identity_medium_fd(fd, total, 512, id2, sizeof id2,
+		    err, sizeof err) == 0 && strcmp(id1, id2) == 0,
+		    "tozsamosc jest powtarzalna");
+		/* Zmiana jednego bajtu kodu rozruchowego zmienia tozsamosc. */
+		check(pwrite(fd, "X", 1, 440) == 1, "zmiana bajtu nosnika");
+		check(pm_identity_medium_fd(fd, total, 512, id3, sizeof id3,
+		    err, sizeof err) == 0 && strcmp(id1, id3) != 0,
+		    "zmiana zawartosci zmienia tozsamosc");
+		close(fd);
+		unlink(path);
+	}
+
+	/* Model z DUID: tozsamosc modelowa dozwolona i powtarzalna. */
+	memset(&disk, 0, sizeof disk);
+	disk.scheme = PM_SCHEME_MBR;
+	disk.sector_size = 512;
+	disk.total_sectors = 4096;
+	disk.size = 4096ULL * 512;
+	disk.size_known = 1;
+	snprintf(disk.duid, sizeof disk.duid, "0123456789abcdef");
+	check(pm_identity_model(&disk, id1, sizeof id1) == 0 &&
+	    pm_identity_model(&disk, id2, sizeof id2) == 0 &&
+	    strcmp(id1, id2) == 0,
+	    "model z DUID ma powtarzalna tozsamosc");
+
+	/* Model bez jakiegokolwiek identyfikatora jest niejednoznaczny. */
+	memset(&disk, 0, sizeof disk);
+	disk.scheme = PM_SCHEME_MBR;
+	disk.sector_size = 512;
+	disk.total_sectors = 4096;
+	disk.size = 4096ULL * 512;
+	disk.size_known = 1;
+	check(pm_identity_model(&disk, id1, sizeof id1) != 0,
+	    "model bez DUID/GUID jest odrzucany jako niejednoznaczny");
+
+	/*
+	 * Format disklabel(8) uzywa "bytes/sector:", a nie "sectorsize:".
+	 * Ten test pilnuje, ze pomocnik i backend czytaja realny format.
+	 */
+	{
+		uint32_t lss = 0;
+		uint64_t ltotal = 0;
+		const char *label =
+		    "type: SCSI\ndisk: test\nbytes/sector: 512\n"
+		    "total sectors: 3948544\n";
+
+		check(pm_identity_label_geometry(label, &lss, &ltotal) == 0 &&
+		    lss == 512 && ltotal == 3948544ULL,
+		    "geometria z realnego formatu disklabel");
+		check(pm_identity_label_geometry("type: SCSI\n", &lss,
+		    &ltotal) != 0,
+		    "brak geometrii w tekscie jest wykrywany");
+	}
+}
+
+int
+main(void)
+{
+	PmDisk disk, changed;
+	PmDevicePlan dp;
+	PmPlan plan;
+	PmBackendCaps caps;
+	char tmpl[] = "/tmp/pmdevtest.XXXXXX";
+	char dir[PATH_MAX], path[PATH_MAX], path2[PATH_MAX], path3[PATH_MAX];
+	char path4[PATH_MAX], backend[PATH_MAX], out[4096], err[512];
+	char cwd[PATH_MAX];
+	int status, rc;
+	uint64_t fp1, fp2;
+
+	setvbuf(stdout, NULL, _IONBF, 0);
+	check(pm_device_name_valid("sd0") == 1, "nazwa sd0 poprawna");
+	check(pm_device_name_valid("vnd1") == 1, "nazwa vnd1 poprawna");
+	check(pm_device_name_valid("../sd0") == 0, "odrzucono traversal");
+	check(pm_device_name_valid("sd0/../sd1") == 0,
+	    "odrzucono separator w nazwie");
+	check(pm_device_name_valid("SD0") == 0, "odrzucono wielkie litery");
+	check(pm_device_raw_path("sd1", path, sizeof path) == 0 &&
+	    strcmp(path, "/dev/rsd1c") == 0, "ścieżka raw sd1");
+	check(pm_device_part_path("sd1", 'a', path, sizeof path) == 0 &&
+	    strcmp(path, "/dev/rsd1a") == 0, "ścieżka partycji sd1a");
+	check(pm_device_part_path("sd1", 'c', path, sizeof path) != 0,
+	    "partycja c niedozwolona dla formatowania");
+
+	make_disk(&disk, "sd0");
+	check(pm_device_mounted("sd0", out, sizeof out) == 1,
+	    "sd0 rozpoznany jako zamontowany");
+	check(pm_device_mounted("sd1", out, sizeof out) == 0,
+	    "sd1 nie jest zamontowany");
+
+	fp1 = pm_disk_fingerprint(&disk);
+	pm_disk_clone(&changed, &disk);
+	changed.parts[0].size += 512;
+	fp2 = pm_disk_fingerprint(&changed);
+	check(fp1 != fp2, "fingerprint zmienia się po zmianie partycji");
+	pm_disk_free(&changed);
+
+	make_plan(&plan, PM_OP_DELETE, "GPT 1");
+	if (mkdtemp(tmpl) == NULL) {
+		perror("mkdtemp");
+		return 1;
+	}
+	snprintf(dir, sizeof dir, "%s", tmpl);
+	snprintf(path, sizeof path, "%s/plan", dir);
+	snprintf(path2, sizeof path2, "%s/plan2", dir);
+	snprintf(path3, sizeof path3, "%s/plan3", dir);
+	snprintf(path4, sizeof path4, "%s/plan4", dir);
+	snprintf(err, sizeof err, ".");
+	check(pm_plan_save(path, "sd1", &disk, &plan, err, sizeof err) == 0,
+	    "zapis planu urządzenia");
+	check(pm_plan_load(path, &dp, err, sizeof err) == 0,
+	    "odczyt planu urządzenia");
+	check(strcmp(dp.device, "sd1") == 0 && dp.plan.count == 1 &&
+	    dp.plan.ops[0].kind == PM_OP_DELETE,
+	    "plan zachowuje urządzenie i operację");
+	check(strtoull(dp.fingerprint, NULL, 16) == fp1,
+	    "fingerprint w planie zgodny z modelem");
+
+	if (getcwd(cwd, sizeof cwd) != NULL)
+		snprintf(backend, sizeof backend, "%s/bin/pm-device-backend",
+		    cwd);
+	else
+		snprintf(backend, sizeof backend, "./bin/pm-device-backend");
+
+	{
+		char *argv[] = { backend, (char *)"--check", path, NULL };
+
+		if (run_capture(argv, out, sizeof out, &status) == 0) {
+			/*
+			 * Bez root backend nie ma dostepu do tablicy ani
+			 * tozsamosci nosnika. Moze jedynie potwierdzic
+			 * kontrole wstepna - i musi to powiedziec wprost (S-01).
+			 */
+			check(status == 0 &&
+			    strstr(out, "PMCHECK precheck=ok") != NULL &&
+			    strstr(out, "full=no") != NULL,
+			    "check sd1 bez root: jawnie precheck, bez zapisu");
+			check(strstr(out, "PMCHECK ok") == NULL,
+			    "check bez root nie oglasza pelnego PMCHECK ok");
+		} else {
+			check(0, "check sd1: uruchomienie backendu");
+		}
+	}
+	check(access("result", F_OK) != 0, "check nie tworzy wyniku w cwd");
+	{
+		char result[PATH_MAX];
+
+		snprintf(result, sizeof result, "%s/result", dir);
+		check(access(result, F_OK) != 0,
+		    "check nie tworzy pliku wyniku");
+	}
+
+	/* sd0 jest zamontowany — check musi odmówić kodem 4. */
+	check(pm_plan_save(path2, "sd0", &disk, &plan, err, sizeof err) == 0,
+	    "zapis planu dla sd0");
+	{
+		char *argv[] = { backend, (char *)"--check", path2, NULL };
+
+		run_capture(argv, out, sizeof out, &status);
+		check(status == 4 && strstr(out, "zamontowan") != NULL,
+		    "check sd0: odmowa z powodu mountu");
+	}
+
+	/* Apply jako zwykły użytkownik musi odmówić przed otwarciem /dev. */
+	{
+		char *argv[] = { backend, (char *)"--apply", path, NULL };
+
+		run_capture(argv, out, sizeof out, &status);
+		check(status == 3 && strstr(out, "doas") != NULL,
+		    "apply jako user: odmowa, wymagane doas");
+	}
+
+	/* Stary plan bez tozsamosci nosnika musi byc odrzucony (K-02). */
+	{
+		char oldplan[PATH_MAX];
+		int fd;
+
+		snprintf(oldplan, sizeof oldplan, "%s/plan_legacy", dir);
+		fd = open(oldplan, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+		if (fd >= 0) {
+			dprintf(fd, "PMPLAN 1\ndevice=sd1\nsize=1024\n"
+			    "total=2\nfirst=0\nlast=1\nsector=512\n"
+			    "scheme=1\nfingerprint=0000000000000000\n"
+			    "count=1\nop=kind=2|level=0|target=GPT 1|"
+			    "parent=|start=0|size=0|type=|fs=|name=|grow=0\n");
+			close(fd);
+			(void)chmod(oldplan, 0600);
+			{
+				char *argv[] = { backend, (char *)"--check",
+				    oldplan, NULL };
+
+				run_capture(argv, out, sizeof out, &status);
+				check(status == 2 &&
+				    strstr(out, "format planu") != NULL,
+				    "odrzucono plan PMPLAN 1 bez tozsamosci");
+			}
+		}
+	}
+
+	/* Niebezpieczna nazwa urządzenia w planie. */
+	{
+		int fd = open(path3, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+
+		if (fd >= 0) {
+			dprintf(fd, "PMPLAN 1\ndevice=sd0/../sd1\n"
+			    "size=1024\ntotal=2\nfirst=0\nlast=1\n"
+			    "sector=512\nscheme=1\nfingerprint=0000000000000000\n"
+			    "count=1\nop=kind=2|level=0|target=GPT 1|parent=|"
+			    "start=0|size=0|type=|fs=|name=|grow=0\n");
+			close(fd);
+			check(chmod(path3, 0600) == 0, "uprawnienia planu");
+			{
+				char *argv[] = { backend, (char *)"--check",
+				    path3, NULL };
+
+				run_capture(argv, out, sizeof out, &status);
+				check(status == 2, "odrzucono traversal w planie");
+			}
+		}
+	}
+
+	/* Katalog planu 0755 jest zbyt szeroki. */
+	{
+		char sub[PATH_MAX], p5[PATH_MAX];
+		int fd;
+
+		snprintf(sub, sizeof sub, "%s/sub", dir);
+		mkdir(sub, 0755);
+		snprintf(p5, sizeof p5, "%s/plan", sub);
+		fd = open(p5, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		if (fd >= 0) {
+			dprintf(fd, "PMPLAN 1\ndevice=sd1\nsize=1024\n"
+			    "total=2\nfirst=0\nlast=1\nsector=512\nscheme=1\n"
+			    "fingerprint=0000000000000000\ncount=1\n"
+			    "op=kind=2|level=0|target=GPT 1|parent=|start=0|"
+			    "size=0|type=|fs=|name=|grow=0\n");
+			close(fd);
+			check(chmod(p5, 0644) == 0, "uprawnienia planu w sub");
+			{
+				char *argv[] = { backend, (char *)"--check",
+				    p5, NULL };
+
+				run_capture(argv, out, sizeof out, &status);
+				check(status == 2,
+				    "odrzucono zbyt szeroki katalog planu");
+			}
+		}
+	}
+
+	/* Walidacja formatowania: tylko disklabel na urządzeniu. */
+	memset(&caps, 0, sizeof caps);
+	caps.device_backend = 1;
+	caps.device_writable = 1;
+	caps.newfs_available = 1;
+	caps.newfs_msdos_available = 1;
+	caps.growfs_available = 1;
+	pm_plan_init(&plan);
+	plan.ops[0].kind = PM_OP_FORMAT;
+	plan.ops[0].target_id[0] = '\0';
+	snprintf(plan.ops[0].target_id, sizeof plan.ops[0].target_id,
+	    "GPT 1");
+	snprintf(plan.ops[0].fs, sizeof plan.ops[0].fs, "ffs");
+	plan.count = 1;
+	check(pm_plan_validate(&disk, &plan, &caps, err, sizeof err) != 0 &&
+	    (strstr(err, "OpenBSD") != NULL ||
+	    strstr(err, "kontener") != NULL),
+	    "odrzucono format kontenera OpenBSD na urządzeniu");
+
+	plan.ops[0].target_id[0] = '\0';
+	snprintf(plan.ops[0].target_id, sizeof plan.ops[0].target_id, "a");
+	check(pm_plan_validate(&disk, &plan, &caps, err, sizeof err) == 0,
+	    "format partycji disklabel na urządzeniu dozwolony");
+
+	/* PARTYCJA GPT/MBR z ustaloną literą urządzenia (np. EFI/FAT). */
+	disk.parts[0].has_label = 0;
+	disk.parts[0].child_count = 0;
+	snprintf(disk.parts[0].type, sizeof disk.parts[0].type, "EFI Sys");
+	disk.parts[0].dev_letter = 'i';
+	plan.ops[0].target_id[0] = '\0';
+	snprintf(plan.ops[0].target_id, sizeof plan.ops[0].target_id, "GPT 1");
+	snprintf(plan.ops[0].fs, sizeof plan.ops[0].fs, "FAT");
+	check(pm_plan_validate(&disk, &plan, &caps, err, sizeof err) == 0,
+	    "format partycji GPT przez literę urządzenia dozwolony");
+	disk.parts[0].dev_letter = '\0';
+	/*
+	 * Bez kontenera OpenBSD jądro po disklabel -c zbuduje domyślną
+	 * etykietę i nada literę partycji GPT/MBR. Walidacja nie może tego
+	 * blokować przed zapisem.
+	 */
+	check(pm_plan_validate(&disk, &plan, &caps, err, sizeof err) == 0,
+	    "format GPT bez litery dozwolony, gdy brak kontenera OpenBSD");
+
+	/* Z kontenerem OpenBSD nowa partycja dostaje wpis aliasu i-p. */
+	{
+		PmPartition *cont = pm_disk_add_part(&disk, PM_KIND_GPT);
+
+		if (cont != NULL) {
+			snprintf(cont->id, sizeof cont->id, "GPT 3");
+			snprintf(cont->type, sizeof cont->type, "OpenBSD");
+			cont->index = 3;
+			cont->sector_size = 512;
+			cont->start = 61440ULL * 512;
+			cont->size = 8192ULL * 512;
+			cont->start_known = 1;
+			cont->size_known = 1;
+			cont->has_label = 1;
+		}
+		check(cont != NULL &&
+		    pm_plan_validate(&disk, &plan, &caps, err,
+		    sizeof err) == 0,
+		    "format GPT bez litery dozwolony przy disklablu "
+		    "(backend dopisze alias i-p)");
+	}
+
+	/* Rozwiązywanie litery na modelu po zapisie (bez urządzenia). */
+	{
+		PmDisk live;
+		PmPartition target;
+		PmPartition *p, *c;
+		char letter = '\0';
+
+		memset(&live, 0, sizeof live);
+		snprintf(live.name, sizeof live.name, "sd9");
+		live.scheme = PM_SCHEME_GPT;
+		live.sector_size = 512;
+		live.total_sectors = 200000;
+		live.size = live.total_sectors * 512;
+		live.size_known = 1;
+		p = pm_disk_add_part(&live, PM_KIND_GPT);
+		snprintf(p->id, sizeof p->id, "GPT 1");
+		snprintf(p->type, sizeof p->type, "OpenBSD");
+		p->index = 1;
+		p->sector_size = 512;
+		p->start = 2048ULL * 512;
+		p->size = 40960ULL * 512;
+		p->start_known = 1;
+		p->size_known = 1;
+		p->has_label = 1;
+		c = pm_part_add_child(p, PM_KIND_LABEL);
+		snprintf(c->id, sizeof c->id, "a");
+		c->index = 0;
+		c->sector_size = 512;
+		c->start = 4096ULL * 512;
+		c->size = 32768ULL * 512;
+		c->start_known = 1;
+		c->size_known = 1;
+		p = pm_disk_add_part(&live, PM_KIND_GPT);
+		snprintf(p->id, sizeof p->id, "GPT 2");
+		snprintf(p->type, sizeof p->type, "EFI Sys");
+		p->index = 2;
+		p->sector_size = 512;
+		p->start = 40960ULL * 512;
+		p->size = 20480ULL * 512;
+		p->start_known = 1;
+		p->size_known = 1;
+		p->dev_letter = 'i';
+
+		memset(&target, 0, sizeof target);
+		p = &target;
+		p->kind = PM_KIND_LABEL;
+		snprintf(p->id, sizeof p->id, "a");
+		p->index = 0;
+		p->sector_size = 512;
+		p->start = 4096ULL * 512;
+		p->size = 32768ULL * 512;
+		p->start_known = 1;
+		p->size_known = 1;
+		check(pm_device_resolve_letter(&live, p, &letter, err,
+		    sizeof err) == 0 && letter == 'a',
+		    "rozwiązano literę partycji disklabel po geometrii");
+
+		letter = '\0';
+		p->kind = PM_KIND_GPT;
+		snprintf(p->id, sizeof p->id, "GPT 2");
+		p->index = 2;
+		p->start = 40960ULL * 512;
+		p->size = 20480ULL * 512;
+		check(pm_device_resolve_letter(&live, p, &letter, err,
+		    sizeof err) == 0 && letter == 'i',
+		    "rozwiązano literę partycji GPT przez geometrię");
+
+		p->size = 4096ULL * 512;
+		check(pm_device_resolve_letter(&live, p, &letter, err,
+		    sizeof err) != 0,
+		    "odrzucono literę przy niezgodnej geometrii");
+		pm_disk_free(&live);
+	}
+
+	/* doas */
+	if (access("/usr/bin/doas", X_OK) == 0) {
+		char *argv[7] = { (char *)"/usr/bin/doas", (char *)"-C",
+		    (char *)"/etc/doas.conf", backend, NULL, NULL, NULL };
+
+		run_capture(argv, out, sizeof out, &status);
+		check(status == 0 && strstr(out, "permit") != NULL,
+		    "doas -C: backend dozwolony przez politykę");
+		argv[1] = (char *)"-n";
+		argv[2] = backend;
+		argv[3] = (char *)"--check";
+		argv[4] = path;
+		argv[5] = NULL;
+		run_capture(argv, out, sizeof out, &status);
+		check(status != 0 && strstr(out, "Authentication") != NULL,
+		    "doas -n: brak autoryzacji, backend nieuruchomiony");
+	}
+
+	/* Pomocnik: protokół tylko-do-odczytu i brak znaczników w błędzie. */
+	{
+		char *argv1[] = { (char *)"./bin/pm-priv-helper",
+		    (char *)"--capabilities", NULL };
+		char *argv2[] = { (char *)"./bin/pm-priv-helper",
+		    (char *)"--check", (char *)"sd0", NULL };
+
+		if (run_capture(argv1, out, sizeof out, &status) == 0) {
+			check(status == 0 && strstr(out, "read_only=1") != NULL &&
+			    strstr(out, "version=0.5") != NULL,
+			    "pomocnik deklaruje tylko odczyt i wersję");
+		} else {
+			check(0, "uruchomienie pomocnika --capabilities");
+		}
+		if (run_capture(argv2, out, sizeof out, &status) == 0) {
+			check((status == 0 && strstr(out,
+			    "device_read=yes") != NULL) ||
+			    (status == 3 && strstr(out,
+			    "device_read=no") != NULL),
+			    "pomocnik --check zwraca jednoznaczny wynik");
+			check(strstr(out, "@@") == NULL,
+			    "pomocnik --check bez znaczników protokołu");
+		} else {
+			check(0, "uruchomienie pomocnika --check");
+		}
+		{
+			char *argv3[] = { (char *)"./bin/pm-priv-helper",
+			    (char *)"--read", (char *)"sd0", NULL };
+
+			if (run_capture(argv3, out, sizeof out,
+			    &status) == 0) {
+				check(strstr(out, "disklabel_status=-1") == NULL &&
+				    strstr(out, "fdisk_status=-1") == NULL,
+				    "narzędzia działają pod execpromises");
+				check(strstr(out,
+				    "pledge: Operation not permitted") == NULL,
+				    "brak błędu pledge w disklabel");
+				check(strstr(out, "/usr/mdec/mbr") == NULL,
+				    "fdisk widzi /usr/mdec/mbr (unveil)");
+			} else {
+				check(0, "uruchomienie pomocnika --read");
+			}
+		}
+	}
+
+
+	/* Regresja: niepełny/nieudany odczyt urządzenia blokuje write_allowed */
+	memset(&changed, 0, sizeof changed);
+	rc = pm_device_load("sd99", &changed, err, sizeof err);
+	check(rc != 0 && changed.write_allowed == 0,
+	    "niepełny odczyt urządzenia odmawia write_allowed");
+
+	rc = pm_plan_execute_device("/dev/rsd1c", &disk, &plan, &changed,
+	    err, sizeof err);
+	check(rc != 0 && strstr(err, "pm-device-backend") != NULL,
+	    "in-process device write wymaga zewnętrznego backendu");
+
+	check_pqi_letters();
+	identity_tests();
+
+	pm_disk_free(&disk);
+	unlink(path);
+	unlink(path2);
+	unlink(path3);
+	unlink(path4);
+	rmdir(dir);
+	printf("%d/%d sprawdzeń OK\n", checks - failures, checks);
+	if (failures != 0) {
+		printf("TEST_DEVICE FAIL\n");
+		return 1;
+	}
+	printf("TEST_DEVICE PASS\n");
+	return 0;
+}
