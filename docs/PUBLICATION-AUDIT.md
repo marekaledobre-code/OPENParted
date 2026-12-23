@@ -31,3 +31,5 @@ documentation update. No repository or binary was published.
 
 This is a focused history and packaging review, not a guarantee that every
 upstream source file or future package is free of sensitive data.
+
+The historical helper installer now resolves its checkout from its own location; older Git commits still retain the previous absolute path. Other historical test scripts remain host-specific.

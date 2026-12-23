@@ -1,7 +1,7 @@
 #!/bin/sh
 # Install only the tested read-only helper. Does not change doas policy or disks.
 set -eu
-ROOT=/home/jeruba/projects/openbsd-partition-manager-deepcode
+ROOT=$(CDPATH= cd "$(dirname "$0")" && pwd -P)
 TARGET=/usr/local/libexec/openbsd-partition-manager/pm-priv-helper
 EXPECTED=ef1bd72f95ab62eca71cc7f3c36a75ec3b128652dfc37aaae1e413e54007a06f
 cd "$ROOT"
