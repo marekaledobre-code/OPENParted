@@ -44,7 +44,7 @@ The first command must report `permit`. Launch `/usr/local/bin/openbsd-partition
 
 ## Optional formatters
 
-Core OpenBSD formatters are system tools. For additional formats, the local build recipes are `sh experimental/image-formats/build.sh` and `sh experimental/image-formats/build-ports.sh`, run as an unprivileged user from the checkout. They verify source archive SHA-256 values listed in `experimental/image-formats/sources` and `port-sources`; see that port's README for compiler, archive and library requirements. The Btrfs build is invoked by the first script and has separate dependencies. These recipes are experimental and outside this Git candidate.
+Core OpenBSD formatters are system tools. The Makefile embeds the checkout's absolute `bin/` path as `PM_FORMAT_DIR` for image formatters; keep that checkout and its built optional tools at the same path when using image mode. The root-owned `/usr/local/sbin/openparted` copies are for device mode. This fixed-path design limits relocatable binary installation. For additional formats, the local build recipes are `sh experimental/image-formats/build.sh` and `sh experimental/image-formats/build-ports.sh`, run as an unprivileged user from the checkout. They verify source archive SHA-256 values listed in `experimental/image-formats/sources` and `port-sources`; see that port's README for compiler, archive and library requirements. The Btrfs build is invoked by the first script and has separate dependencies. These recipes are experimental and outside this Git candidate.
 
 After building and reviewing each tool and its license, install only the desired formatter binaries into the root-owned directory used by the source's formatter lookup, `/usr/local/sbin/openparted`:
 
@@ -53,4 +53,6 @@ doas install -d -o root -g wheel -m 755 /usr/local/sbin/openparted
 doas install -o root -g wheel -m 755 bin/mkexfatfs bin/mkudffs bin/mkfs.btrfs bin/mkfs.f2fs bin/mkfs.nilfs2 bin/hformat bin/newfs_hfs bin/newfs_freebsd bin/newfs_netbsd bin/mkfs.xfs /usr/local/sbin/openparted/
 ```
 
-Install only executables that actually exist. External ext and NTFS utilities must be installed as their OpenBSD packages and verified at the paths expected by the application. Do not interpret installation as proof that all format or device paths work.
+Install only executables that actually exist. Optional grow tools `resize.f2fs`, `growfs_freebsd` and `resize_netbsd` have the same root-owned device directory rule and can be installed from `bin/` after separate review. External ext and NTFS utilities must be installed as their OpenBSD packages and verified at the paths expected by the application (`/usr/local/sbin/mkfs.ext2`, `mkfs.ext3`, `mkfs.ext4`, `mkntfs` or `mkfs.ntfs`, and the corresponding resize tools). Do not interpret installation as proof that all format or device paths work.
+
+The formatter build scripts and source archives are currently excluded from this Git candidate by `.gitignore`. To reproduce their builds, obtain the separately maintained `experimental/` sources and archives with their license files. A public formatter source bundle is still a release deliverable.
