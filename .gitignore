@@ -51,3 +51,6 @@ id_*
 /tests/usb_pqi_seed
 !/tests/test_*.py
 !/tests/test_*.sh
+/tests/__pycache__/
+/tests/bench_move_vnd
+/tests/disklabel_move_plan
