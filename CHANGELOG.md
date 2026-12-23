@@ -7,7 +7,7 @@
 - Separate privileged device backend with `doas` authorization, read-only helper and post-apply reread.
 - Image and automated regression tests cover plan validation, file-system detection and selected format/resize paths.
 - The user reports physical sd1 CREATE, DELETE, FORMAT, MOVE (27–29 MB/s), FFS/ext4 SHRINK, ext4 GROW (102 to 150 GiB), and CREATE plus FORMAT of a second OpenBSD disklabel partition on 2026-12-23. This is user-reported evidence, not a claim that every format was verified.
-- This freeze adds release documentation and Git hygiene without changing working source code.
+- This freeze adds release documentation, Git hygiene, and the optional port source bundle without changing working source code.
 
 ### Publication blockers
 
