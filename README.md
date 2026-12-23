@@ -43,3 +43,9 @@ This is a release candidate, not an assurance of data safety. Physical writes, i
 ## Licensing
 
 See [LICENSES.md](LICENSES.md). Original OPENParted code is ISC licensed. Ported tools retain their own licenses, author notices and source obligations. OPENParted is independent of the OpenBSD project.
+
+## Author and Maintainer
+
+**Marek Zakrzewski** — Founder and maintainer of OPENParted.
+
+GitHub: [@marekaledobre-code](https://github.com/marekaledobre-code)
