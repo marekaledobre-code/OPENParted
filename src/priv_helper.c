@@ -251,11 +251,14 @@ probe_read_aligned(int fd, uint32_t ss, uint64_t start_bytes,
 static const char *
 probe_part_fs(int fd, uint32_t ss, uint64_t start_bytes, uint64_t size_bytes)
 {
-	unsigned char sb[512];
+	unsigned char sb[512], boot[512], meta_sb[512];
 	unsigned char iso[8];
+	int boot_ok = 0, meta_ok;
 
 	if (probe_read_aligned(fd, ss, start_bytes, size_bytes, 0,
 	    sb, sizeof sb) == 0) {
+		memcpy(boot, sb, sizeof boot);
+		boot_ok = 1;
 		if (memcmp(sb + 3, "EXFAT   ", 8) == 0 &&
 		    le_u16(sb + 510) == 0xaa55 && sb[108] >= 9 &&
 		    sb[108] <= 12 && ext_u32(sb + 92) > 0)
@@ -321,9 +324,10 @@ probe_part_fs(int fd, uint32_t ss, uint64_t start_bytes, uint64_t size_bytes)
 	    16ULL * 2048ULL + 1ULL, iso, 5) == 0 &&
 	    memcmp(iso, "CD001", 5) == 0)
 		return "cd9660";
-	if (probe_read_aligned(fd, ss, start_bytes, size_bytes,
-	    1024ULL, sb, sizeof sb) == 0 &&
-	    le_u16(sb + 56) == 0xef53U) {
+	meta_ok = probe_read_aligned(fd, ss, start_bytes, size_bytes,
+	    1024ULL, sb, sizeof sb) == 0;
+	if (meta_ok) memcpy(meta_sb, sb, sizeof meta_sb);
+	if (meta_ok && le_u16(sb + 56) == 0xef53U) {
 		uint32_t compat = ext_u32(sb + 92);
 		uint32_t incompat = ext_u32(sb + 96);
 		uint32_t rocompat = ext_u32(sb + 100);
@@ -335,7 +339,8 @@ probe_part_fs(int fd, uint32_t ss, uint64_t start_bytes, uint64_t size_bytes)
 			return "ext3";
 		return "ext2";
 	}
-	if (probe_read_aligned(fd, ss, start_bytes, size_bytes, 0,
+	if (boot_ok) memcpy(sb, boot, sizeof sb);
+	if (boot_ok || probe_read_aligned(fd, ss, start_bytes, size_bytes, 0,
 	    sb, sizeof sb) == 0) {
 		if (memcmp(sb, "XFSB", 4) == 0) {
 			uint32_t bs = ((uint32_t)sb[4] << 24) |
@@ -351,11 +356,12 @@ probe_part_fs(int fd, uint32_t ss, uint64_t start_bytes, uint64_t size_bytes)
 				return "apfs";
 		}
 	}
-	if (probe_read_aligned(fd, ss, start_bytes, size_bytes,
-	    1024ULL, sb, 4) == 0 &&
+	if (meta_ok) memcpy(sb, meta_sb, sizeof sb);
+	if ((meta_ok || probe_read_aligned(fd, ss, start_bytes, size_bytes,
+	    1024ULL, sb, 4) == 0) &&
 	    sb[0] == 'H' && sb[1] == '+' && sb[2] == 0 && sb[3] == 4)
 		return "hfsplus";
-	if (probe_read_aligned(fd, ss, start_bytes, size_bytes,
+	if (meta_ok || probe_read_aligned(fd, ss, start_bytes, size_bytes,
 	    1024, sb, sizeof sb) == 0) {
 		if (!memcmp(sb, "BD", 2) && sb[36] <= 27)
 			return "hfs";
