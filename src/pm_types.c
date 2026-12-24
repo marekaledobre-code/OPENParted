@@ -242,7 +242,7 @@ const char *
 pm_type_name_for_mbr(unsigned int code)
 {
 	const PmPartitionType *t = pm_type_by_mbr(code);
-	static char unknown[8];
+	static _Thread_local char unknown[8];
 
 	if (t != NULL)
 		return t->name;

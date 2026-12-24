@@ -15,6 +15,7 @@
 #include <sys/wait.h>
 
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -65,7 +66,7 @@ run_helper(const char *helper, const char *device, char *out, size_t outlen,
 
 	*exit_status = -1;
 	out[0] = '\0';
-	if (pipe(pipefd) != 0)
+	if (pipe2(pipefd, O_CLOEXEC) != 0)
 		return -1;
 	pid = fork();
 	if (pid < 0) {

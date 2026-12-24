@@ -9,7 +9,7 @@
 #include <unistd.h>
 
 static const char *fixture_fs = "ext2";
-static int helper_calls;
+static _Atomic int helper_calls;
 static int fixture_ready = 1;
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "line %d: %s: %s\n", __LINE__, #x, err); exit(1); } } while (0)

@@ -26,7 +26,7 @@ WARN		= -Wall -Wextra -Wpedantic -Wshadow -Wstrict-prototypes \
 OPT		?= -O2 -g
 CFLAGS		?= $(OPT)
 ALL_CFLAGS	= $(CSTD) $(WARN) -Werror $(CFLAGS) $(PKG_CFLAGS) -Iinclude
-LDLIBS		= $(PKG_LIBS) -lm -lutil
+LDLIBS		= $(PKG_LIBS) -lm -lutil -pthread
 
 HEADERS		= include/pm_ffs.h include/pm_model.h include/pm_detect.h \
 		  include/pm_gui.h include/pm_gui_map.h \
@@ -133,7 +133,7 @@ $(TEST_DETECT): tests/test_detect.c build/model.o build/detect_demo.o \
 	$(CC) $(CSTD) $(WARN) -Werror $(CFLAGS) -Iinclude tests/test_detect.c \
 	    build/model.o build/detect_demo.o build/detect_openbsd.o \
 	    build/priv_client.o build/identity.o build/ffs.o build/pm_types.o \
-	    -o $(TEST_DETECT)
+	    -o $(TEST_DETECT) -pthread
 
 $(TEST_IMAGE): tests/test_image.c build/model.o build/image.o build/ops.o \
 	    build/identity.o build/ffs.o build/pm_types.o $(HEADERS)
@@ -285,7 +285,7 @@ tests/test_resize_unveil: tests/test_resize_unveil.c build/model.o build/image.o
 
 
 tests/test_resize_detection: tests/test_resize_detection.c build/model.o build/resize_detect_test.o build/ops.o build/image.o build/identity.o build/ffs.o build/pm_types.o $(HEADERS) include/pm_priv.h
-	$(CC) $(CSTD) $(WARN) -Werror $(CFLAGS) -Iinclude tests/test_resize_detection.c build/model.o build/resize_detect_test.o build/ops.o build/image.o build/identity.o build/ffs.o build/pm_types.o -o tests/test_resize_detection
+	$(CC) $(CSTD) $(WARN) -Werror $(CFLAGS) -Iinclude tests/test_resize_detection.c build/model.o build/resize_detect_test.o build/ops.o build/image.o build/identity.o build/ffs.o build/pm_types.o -o tests/test_resize_detection -pthread
 
 build/resize_detect_test.o: src/detect_openbsd.c $(HEADERS)
 	$(CC) $(CSTD) $(WARN) -Werror $(CFLAGS) -Dexecv=pm_resize_test_execv -Iinclude -c src/detect_openbsd.c -o build/resize_detect_test.o

@@ -25,7 +25,9 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -205,9 +207,9 @@ run_capture(const char *path, char *const argv[], char *out, size_t outsz,
 		err[0] = '\0';
 	if (!pm_command_allowed(path, argv))
 		return -1;
-	if (pipe(outp) == -1)
+	if (pipe2(outp, O_CLOEXEC) == -1)
 		return -1;
-	if (pipe(errp) == -1) {
+	if (pipe2(errp, O_CLOEXEC) == -1) {
 		(void)close(outp[0]);
 		(void)close(outp[1]);
 		return -1;
@@ -493,6 +495,12 @@ finalize_identity(PmDisk *disk)
 	    "Brak trwalej tozsamosci nosnika (DUID/GUID) - zapis zablokowany.");
 }
 
+static void *
+probe_worker(void *arg)
+{
+	return probe_layout(arg) ? arg : NULL;
+}
+
 int
 pm_detect_real(PmDiskList *list, char *err, size_t errlen)
 {
@@ -528,10 +536,19 @@ pm_detect_real(PmDiskList *list, char *err, size_t errlen)
 		    strerror(errno));
 
 	for (i = 0; i < list->count; i++) {
-		PmDisk *disk = &list->disks[i];
+		pthread_t worker;
+		void *result;
 
-		if (probe_layout(disk))
-			helper_used = 1;
+		/* Each probe owns one slot. Finish both before applying mounts. */
+		if (i + 1 < list->count && pthread_create(&worker, NULL,
+		    probe_worker, &list->disks[i + 1]) == 0) {
+			helper_used |= probe_layout(&list->disks[i]);
+			pthread_join(worker, &result);
+			helper_used |= result != NULL;
+			i++;
+		} else {
+			helper_used |= probe_layout(&list->disks[i]);
+		}
 	}
 	if (helper_used)
 		(void)apply_mounts(list);
