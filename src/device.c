@@ -416,8 +416,9 @@ collect_model_mounts(PmDisk *disk, char *err, size_t errlen)
 	return 0;
 }
 
-int
-pm_device_load(const char *device, PmDisk *disk, char *err, size_t errlen)
+static int
+device_load(const char *device, PmDisk *disk, char *err, size_t errlen,
+    int probe_fs)
 {
 	char *fdisk_out = NULL, *label_out = NULL;
 	char ferr[256] = "", lerr[256] = "";
@@ -521,7 +522,7 @@ pm_device_load(const char *device, PmDisk *disk, char *err, size_t errlen)
 	}
 	(void)pm_attach_disklabel(disk);
 	pm_disk_finalize_geometry(disk);
-	if (geteuid() == 0 && disk->part_count > 0)
+	if (probe_fs && geteuid() == 0 && disk->part_count > 0)
 		probe_fs_device(raw, disk->parts, disk->part_count);
 	if (!disk->size_known || disk->size == 0) {
 		snprintf(err, errlen, "Nie udało się ustalić rozmiaru urządzenia");
@@ -618,6 +619,12 @@ out:
 	free(fdisk_out);
 	free(label_out);
 	return rc;
+}
+
+int
+pm_device_load(const char *device, PmDisk *disk, char *err, size_t errlen)
+{
+	return device_load(device, disk, err, errlen, 1);
 }
 
 static int
@@ -1856,7 +1863,7 @@ format_guard(void *data, char *err, size_t len)
 	char letter;
 	int ok;
 
-	if (pm_device_load(g->device, &live, err, len))
+	if (device_load(g->device, &live, err, len, 0))
 		return -1;
 	if (g->letter != '\0') {
 		ok = pm_device_resolve_letter(&live, p, &letter, err, len) == 0 &&
@@ -2461,7 +2468,7 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 		}
 		snprintf(apply_stage, sizeof apply_stage,
 		    "odczyt po zapisie tablicy");
-		if (pm_device_load(dp.device, &live, err, errlen) != 0) {
+		if (device_load(dp.device, &live, err, errlen, 0) != 0) {
 			append_note(err, errlen, kernel_diag);
 			pm_disk_free(&current);
 			pm_disk_free(&final);
