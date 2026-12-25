@@ -925,11 +925,11 @@ build_window(PmApp *app)
 	gtk_header_bar_set_title(GTK_HEADER_BAR(app->header),
 	    "Menedżer partycji OpenBSD");
 	gtk_header_bar_set_subtitle(GTK_HEADER_BAR(app->header),
-	    app->mode == PM_MODE_DEMO ? "Wersja 0.5.0 · tryb demonstracyjny" :
-	    app->mode == PM_MODE_IMAGE ? "Wersja 0.5.0 · obraz pliku · operacje" :
-	    app->mode == PM_MODE_DEVICE ? "Wersja 0.5.0 · urządzenie · doas" :
-	    app->mode == PM_MODE_READONLY ? "Wersja 0.5.0 · podgląd diagnostyczny" :
-	    "Wersja 0.5.0 · menedżer partycji · zapis przez doas");
+	    app->mode == PM_MODE_DEMO ? "Wersja 0.6.0-dev · tryb demonstracyjny" :
+	    app->mode == PM_MODE_IMAGE ? "Wersja 0.6.0-dev · obraz pliku · operacje" :
+	    app->mode == PM_MODE_DEVICE ? "Wersja 0.6.0-dev · urządzenie · doas" :
+	    app->mode == PM_MODE_READONLY ? "Wersja 0.6.0-dev · podgląd diagnostyczny" :
+	    "Wersja 0.6.0-dev · menedżer partycji · zapis przez doas");
 	gtk_header_bar_set_show_close_button(GTK_HEADER_BAR(app->header), TRUE);
 	gtk_window_set_titlebar(GTK_WINDOW(app->window), app->header);
 
@@ -4842,14 +4842,14 @@ on_delete_clicked(GtkWidget *w, gpointer data)
 
 
 struct ResizeCtx {
-	GtkWidget *grow, *after, *after_label, *warning, *dialog, *spin;
+	GtkWidget *grow, *after, *after_label, *warning, *dialog, *spin, *summary;
 	GtkWidget *newsizelabel, *direction, *left_check, *minlabel, *maxlabel;
 	GtkWidget *bdir_label, *bdir_box, *bdir_entry, *bdir_info;
 	PmApp *app;
 	PmDisk *disk;
 	PmPartition *part;
 	uint64_t start_lba, current_lba, min_lba, max_lba, align_lba;
-	uint64_t left_min_start, left_max_lba;
+	uint64_t left_min_start, left_max_lba, free_before_lba;
 	uint32_t sector_size;
 	int fs_resize, can_left, left_mode;
 	int ext, ffs, fat, ntfs, mounted;
@@ -5123,6 +5123,52 @@ resize_spin_changed(GtkSpinButton *spin, gpointer data)
 
 
 static void
+resize_update_summary(const struct ResizeCtx *ctx)
+{
+	char text[1400], now[128], minb[192], maxb[192], free_before[128], align_info[160];
+	uint64_t lo, hi;
+
+	if (ctx->summary == NULL)
+		return;
+	lo = ctx->left_mode ? ctx->current_lba : ctx->min_lba;
+	hi = ctx->left_mode ? ctx->left_max_lba : ctx->max_lba;
+	pm_size_details(ctx->part->size, ctx->sector_size, now, sizeof now);
+	pm_tr_buffer(now, sizeof now);
+	pm_size_details(lo * ctx->sector_size, ctx->sector_size, minb, sizeof minb);
+	pm_tr_buffer(minb, sizeof minb);
+	pm_size_details(hi * ctx->sector_size, ctx->sector_size, maxb, sizeof maxb);
+	pm_tr_buffer(maxb, sizeof maxb);
+	pm_size_details(ctx->free_before_lba * ctx->sector_size,
+	    ctx->sector_size, free_before, sizeof free_before);
+	pm_tr_buffer(free_before, sizeof free_before);
+	snprintf(align_info, sizeof align_info,
+	    "Zakres: %llu..%llu sektorów, wyrównanie %llu sektorów%s",
+	    (unsigned long long)lo, (unsigned long long)hi,
+	    (unsigned long long)ctx->align_lba,
+	    ctx->align_lba == 1 ? " (disklabel)" : " (1 MiB)");
+	if (ctx->left_mode)
+		snprintf(text, sizeof text,
+		    "%s\nAktualny rozmiar: %s\nMinimum geometryczne: %s\n"
+		    "Maksymalny dostępny rozmiar: %s\n%s\n"
+		    "Początek: LBA %llu → min. LBA %llu (przesuwany w lewo; koniec LBA %llu stały)\n"
+		    "Wolne przed partycją: %s",
+		    ctx->part->id, now, minb, maxb, align_info,
+		    (unsigned long long)ctx->start_lba,
+		    (unsigned long long)ctx->left_min_start,
+		    (unsigned long long)(ctx->start_lba + ctx->current_lba),
+		    free_before);
+	else
+		snprintf(text, sizeof text,
+		    "%s\nAktualny rozmiar: %s\nMinimum geometryczne: %s\n"
+		    "Maksymalny dostępny rozmiar: %s\n%s\n"
+		    "Początek: LBA %llu (stały podczas RESIZE; dla miejsca przed partycją użyj „Przenieś…”, APPLY, potem RESIZE)\n"
+		    "Wolne przed partycją: %s",
+		    ctx->part->id, now, minb, maxb, align_info,
+		    (unsigned long long)ctx->start_lba, free_before);
+	gtk_label_set_text(GTK_LABEL(ctx->summary), text);
+}
+
+static void
 resize_left_toggled(GtkToggleButton *btn, gpointer data)
 {
 	struct ResizeCtx *ctx = data;
@@ -5153,6 +5199,7 @@ resize_left_toggled(GtkToggleButton *btn, gpointer data)
 		gtk_label_set_text(GTK_LABEL(ctx->minlabel), minb);
 		gtk_label_set_text(GTK_LABEL(ctx->maxlabel), maxb);
 	}
+	resize_update_summary(ctx);
 	resize_spin_changed(GTK_SPIN_BUTTON(ctx->spin), ctx);
 }
 
@@ -5231,8 +5278,8 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 	uint32_t ss;
 	size_t i, count;
 	int shrink = 0, growth = 0, can_left = 0, ext, ffs, fat, mounted, growing;
-	char reason[768], text[1400], now[128], min[192], max[192];
-	char free_before[128], align_info[160], where[PM_TEXT_LEN];
+	char reason[768], left_reason[512] = "", min[192], max[192];
+	char where[PM_TEXT_LEN];
 	PmOperation op;
 	PmBackendCaps caps;
 	struct ResizeCtx ctx;
@@ -5262,9 +5309,19 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 	caps.image_backend = app->mode == PM_MODE_IMAGE;
 	caps.device_backend = app->mode == PM_MODE_DEVICE;
 	can_left = pm_partition_can_resize_left(disk, part, &caps,
-	    &left_min_start, &left_max_lba, NULL, 0) == 0;
+	    &left_min_start, &left_max_lba, left_reason, sizeof left_reason) == 0;
 	if (!shrink && !growth && !can_left) {
-		app_error(app, "Brak dostępnej zmiany rozmiaru", reason);
+		if (left_reason[0] != '\0') {
+			char combined[1400];
+
+			pm_tr_buffer(reason, sizeof reason);
+			pm_tr_buffer(left_reason, sizeof left_reason);
+			snprintf(combined, sizeof combined, "%s\n%s: %s",
+			    reason, pm_tr("Powiększanie w lewo"), left_reason);
+			app_error(app, "Brak dostępnej zmiany rozmiaru", combined);
+		} else {
+			app_error(app, "Brak dostępnej zmiany rozmiaru", reason);
+		}
 		return;
 	}
 	start = pm_partition_start_lba(part);
@@ -5294,26 +5351,10 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 			lower = end;
 	}
 	before = start >= lower ? start - lower : 0;
-	pm_size_details(part->size, ss, now, sizeof now);
-	pm_tr_buffer(now, sizeof now);
 	pm_size_details(maximum * ss, ss, max, sizeof max);
 	pm_tr_buffer(max, sizeof max);
 	pm_size_details(minimum * ss, ss, min, sizeof min);
 	pm_tr_buffer(min, sizeof min);
-	pm_size_details(before * ss, ss, free_before, sizeof free_before);
-	pm_tr_buffer(free_before, sizeof free_before);
-	snprintf(align_info, sizeof align_info,
-	    "Zakres: %llu..%llu sektorów, wyrównanie %llu sektorów%s",
-	    (unsigned long long)minimum, (unsigned long long)maximum,
-	    (unsigned long long)align,
-	    align == 1 ? " (disklabel)" : " (1 MiB)");
-	snprintf(text, sizeof text,
-	    "%s\nAktualny rozmiar: %s\nMinimum geometryczne: %s\n"
-	    "Maksymalny dostępny rozmiar: %s\n%s\n"
-	    "Początek: LBA %llu (stały podczas RESIZE; dla miejsca przed partycją użyj „Przenieś…”, APPLY, potem RESIZE)\n"
-	    "Wolne przed partycją: %s",
-	    part->id, now, min, max, align_info,
-	    (unsigned long long)start, free_before);
 	dialog = gtk_dialog_new_with_buttons(pm_tr("Zmień rozmiar partycji"), GTK_WINDOW(app->window),
 	    GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
 	    pm_tr("Anuluj"), GTK_RESPONSE_CANCEL, pm_tr("Dodaj do kolejki"), GTK_RESPONSE_OK, NULL);
@@ -5321,7 +5362,7 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 	gtk_grid_set_row_spacing(GTK_GRID(grid), 8);
 	gtk_grid_set_column_spacing(GTK_GRID(grid), 10);
 	gtk_container_set_border_width(GTK_CONTAINER(grid), 12);
-	label = gtk_label_new(text);
+	label = gtk_label_new("");
 	gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
 	gtk_label_set_line_wrap(GTK_LABEL(label), TRUE);
 	gtk_grid_attach(GTK_GRID(grid), label, 0, 0, 2, 1);
@@ -5332,9 +5373,11 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 	memset(&ctx, 0, sizeof ctx);
 	ctx.can_left = can_left;
 	ctx.left_mode = can_left && !shrink && !growth;
+	ctx.summary = label;
 	ctx.start_lba = start;
 	ctx.left_min_start = left_min_start;
 	ctx.left_max_lba = left_max_lba;
+	ctx.free_before_lba = before;
 	spin = gtk_spin_button_new_with_range(
 	    ctx.left_mode ? (double)current : (double)minimum,
 	    ctx.left_mode ? (double)left_max_lba : (double)maximum,
@@ -5422,7 +5465,17 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 	gtk_label_set_line_wrap(GTK_LABEL(ctx.warning), TRUE);
 	gtk_label_set_xalign(GTK_LABEL(ctx.warning), 0.0f);
 	gtk_grid_attach(GTK_GRID(grid), ctx.warning, 0, 6, 2, 1);
-	label = gtk_label_new(reason);
+	if (!can_left && before > 0 && left_reason[0] != '\0') {
+		char info[1400];
+
+		pm_tr_buffer(reason, sizeof reason);
+		pm_tr_buffer(left_reason, sizeof left_reason);
+		snprintf(info, sizeof info, "%s\n%s: %s",
+		    reason, pm_tr("Powiększanie w lewo"), left_reason);
+		label = gtk_label_new(info);
+	} else {
+		label = gtk_label_new(reason);
+	}
 	gtk_label_set_line_wrap(GTK_LABEL(label), TRUE);
 	gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
 	gtk_grid_attach(GTK_GRID(grid), label, 0, 7, 2, 1);
@@ -5441,6 +5494,7 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 	gtk_widget_set_tooltip_text(maxlabel, "Najbliższa przeszkoda lub koniec kontenera.");
 	gtk_grid_attach(GTK_GRID(grid), minlabel, 0, 8, 1, 1);
 	gtk_grid_attach(GTK_GRID(grid), maxlabel, 1, 8, 1, 1);
+	resize_update_summary(&ctx);
 	g_signal_connect(spin, "value-changed", G_CALLBACK(resize_spin_changed), &ctx);
 	resize_spin_changed(GTK_SPIN_BUTTON(spin), &ctx);
 	gtk_container_add(GTK_CONTAINER(gtk_dialog_get_content_area(GTK_DIALOG(dialog))), grid);

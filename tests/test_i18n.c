@@ -80,8 +80,26 @@ main(void)
 	    strcmp(pm_tr("Nowa partycja"), "New partition") != 0 ||
 	    strcmp(pm_tr("Kolejka operacji"), "Operation queue") != 0 ||
 	    strcmp(pm_tr("Wykonywanie planu"), "Executing plan") != 0 ||
-	    strstr(pm_tr("Wersja 0.5.0 · urządzenie · doas"), "doas") == NULL)
+	    strstr(pm_tr("Wersja 0.6.0-dev · urządzenie · doas"), "0.6.0-dev") == NULL ||
+	    strcmp(pm_tr("Menedżer partycji OpenBSD 0.6.0-dev"),
+	        "OpenBSD Partition Manager 0.6.0-dev") != 0 ||
+	    strcmp(pm_tr("Powiększanie w lewo"), "Grow left") != 0 ||
+	    strstr(pm_tr("%s\nAktualny rozmiar: %s\nMinimum geometryczne: %s\n"
+	        "Maksymalny dostępny rozmiar: %s\n%s\n"
+	        "Początek: LBA %llu → min. LBA %llu (przesuwany w lewo; koniec LBA %llu stały)\n"
+	        "Wolne przed partycją: %s"), "moved left; end LBA %llu fixed") == NULL)
 		return 8;
+	{
+		char left_msg[256];
+		snprintf(left_msg, sizeof left_msg,
+		    "System plików hfsplus nie obsługuje powiększania w lewo "
+		    "(wymagane wsparcie MOVE i GROW)");
+		pm_tr_buffer(left_msg, sizeof left_msg);
+		if (strcmp(left_msg,
+		    "The hfsplus filesystem does not support growing left "
+		    "(requires both MOVE and GROW support)") != 0)
+			return 16;
+	}
 	if (pm_language_save(PM_LANG_PL) != 0)
 		return 4;
 	pm_i18n_init();
