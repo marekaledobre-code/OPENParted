@@ -1,8 +1,14 @@
-# OPENParted 0.4 release candidate
+# OPENParted 0.5.0
 
 OPENParted is an independent open-source project for OpenBSD. It is not an official OpenBSD project.
 
 OPENParted is a native C11 GTK3/Cairo partition manager for OpenBSD. It displays MBR, GPT and OpenBSD disklabel layouts, plans changes in a queue, previews the resulting layout, and applies a validated plan to a disk image or a device through a privileged backend. The GUI runs as a regular user.
+
+## What's new in 0.5.0
+
+- English is the default interface language. A persistent EN/PL switch translates menus, dialogs, validation and backend messages, the operation queue, and progress text. Demo and read-only sessions allow live switching without saving the preference.
+- Three detection and APPLY performance improvements: successful filesystem probe reads are reused; independent disks are detected with bounded concurrency while results remain ordered; intermediate APPLY geometry checks skip redundant filesystem probes. Final filesystem verification remains complete.
+- Fixes include corrected LASTLABEL/PQI regression cases, accurate GROW tool previews for foreign BSD filesystems, and remaining English translations identified in live GUI checks.
 
 ## Operations and file systems
 
@@ -10,7 +16,7 @@ The interface provides partition creation, deletion, formatting, table initializ
 
 Core formatting paths cover OpenBSD FFS and FAT on images and devices. The source also has paths for ext2/3/4, NTFS, exFAT, UDF, HFS, XFS, F2FS, NILFS2, Btrfs, and other BSD file systems through external tools. Availability depends on the corresponding formatter and target type. The optional port source bundle is in [experimental](experimental/README.md); built binaries are not included. Do not infer physical-device support for those formats from their appearance in the UI.
 
-Resize support depends on file-system detection, tool availability and target type. The ext2/3/4 image and `vnd` paths have regression evidence. FFS growth has dedicated tests. The user reports a physical FFS shrink and MOVE test on 2026-12-23; other file-system and target combinations are not established by that report. See [RESIZE](docs/RESIZE.md) for the detailed matrix.
+Resize support depends on file-system detection, tool availability and target type. See [RESIZE](docs/RESIZE.md) for the detailed matrix. The user reports successful physical MOVE and GROW tests for FreeBSD UFS2 and NetBSD FFSv2. These reports describe application-level completion and its built-in post-operation checks; they do not establish that an independent `fsck` was run or passed.
 
 ## Requirements
 
@@ -36,9 +42,9 @@ The Makefile has no general `install` target. Follow the [OpenBSD installation g
 
 ## Verification and limits
 
-The 2026-11-15 PQI rehearsal read physical `sd1` and used a copied image. On 2026-12-23 the user personally reported physical `sd1` CREATE, DELETE, FORMAT, MOVE (27–29 MB/s), FFS and ext4 SHRINK, ext4 GROW (102 to 150 GiB), and CREATE plus FORMAT of a second OpenBSD disklabel partition. These are user-reported tests; no independent raw log is included. Other format and target combinations have not been physically verified by this report. See [TESTING](docs/TESTING.md), [installation](docs/INSTALL.md), and [release notes](CHANGELOG.md).
+The 2026-11-15 PQI rehearsal read physical `sd1` and used a copied image. On 2026-12-23 the user reported physical `sd1` CREATE, DELETE, FORMAT, MOVE (27–29 MB/s), FFS and ext4 SHRINK, ext4 GROW (102 to 150 GiB), and CREATE plus FORMAT of a second OpenBSD disklabel partition. The user later reported successful physical MOVE and GROW for FreeBSD UFS2 and NetBSD FFSv2. These are user-reported results, not independently collected logs. Application-level reread and filesystem checks are distinct from running an independent `fsck`; no independent `fsck` result is claimed here. See [TESTING](docs/TESTING.md), [installation](docs/INSTALL.md), and [release notes](CHANGELOG.md).
 
-This is a release candidate, not an assurance of data safety. Physical writes, installed `doas` policy and third-party formatter distribution still need release review. A failed operation can leave a partly applied plan. Back up data before any manual device test.
+A failed operation can leave a partly applied plan. Back up data before any manual device test.
 
 ## Licensing
 
