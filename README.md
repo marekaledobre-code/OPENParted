@@ -56,5 +56,7 @@ See [LICENSES.md](LICENSES.md). Original OPENParted code is ISC licensed. Ported
 
 GitHub: [@marekaledobre-code](https://github.com/marekaledobre-code)
 ## Screenshots
+<img width="1200" height="777" alt="OPENParted-0 5 0-ENa" src="https://github.com/user-attachments/assets/a387b76b-97ee-4d23-a619-493603883e9b" />
+
 <img width="1200" height="777" alt="OPENParted-GPT-FFS" src="https://github.com/user-attachments/assets/f3389b45-fe9f-40b0-a30b-d20df43e6698" />
 <img width="1200" height="777" alt="OPENParted-ext4-SHRINK" src="https://github.com/user-attachments/assets/45bec4bc-d455-402f-88d7-66e24c3d62c5" />
