@@ -364,3 +364,13 @@ gui-format-test: $(OBJ) tests/test_gui_formats.c
 
 
 build/pm_i18n.o: src/pm_i18n_catalog.h
+
+tests/test_resize_left: tests/test_resize_left.c build/pm_i18n.o build/model.o build/image.o build/ops.o build/identity.o build/ffs.o build/pm_types.o $(HEADERS)
+	$(CC) $(ALL_CFLAGS) tests/test_resize_left.c build/pm_i18n.o build/model.o build/image.o build/ops.o build/identity.o build/ffs.o build/pm_types.o -o tests/test_resize_left $(LDLIBS)
+
+resize-left-test: tests/test_resize_left
+	./tests/test_resize_left
+
+test: resize-left-test
+
+.PHONY: resize-left-test

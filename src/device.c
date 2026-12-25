@@ -42,6 +42,7 @@
  * statyczne wystarczają; są resetowane na początku pm_device_apply(). */
 static int apply_partial;
 static char apply_stage[128];
+static const char *apply_partial_note;
 
 static void
 device_move_progress(PmMoveStage stage, uint64_t done, uint64_t total, void *ctx)
@@ -883,11 +884,18 @@ write_result(const char *plan_path, uid_t owner, int ok, const char *message)
 	 * ustawiona przez cały zapis i sukces raportował partial=1.
 	 */
 	partial = ok ? 0 : (apply_partial ? 1 : 0);
-	dprintf(fd,
-	    "PMRESULT 1\nstatus=%s\npartial=%d\nstage=%s\nmessage=%s\n",
-	    ok ? "ok" : "error", partial,
-	    apply_stage[0] ? apply_stage : "walidacja",
-	    message != NULL ? message : "");
+	if (!ok && apply_partial_note != NULL && apply_partial_note[0] != '\0')
+		dprintf(fd,
+		    "PMRESULT 1\nstatus=error\npartial=%d\nstage=%s\nmessage=%s [%s]\n",
+		    partial,
+		    apply_stage[0] ? apply_stage : "walidacja",
+		    message != NULL ? message : "", apply_partial_note);
+	else
+		dprintf(fd,
+		    "PMRESULT 1\nstatus=%s\npartial=%d\nstage=%s\nmessage=%s\n",
+		    ok ? "ok" : "error", partial,
+		    apply_stage[0] ? apply_stage : "walidacja",
+		    message != NULL ? message : "");
 	if (fsync(fd) != 0) {
 		close(fd);
 		return -1;
@@ -1925,6 +1933,7 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 	memset(fs_size_bytes, 0, sizeof fs_size_bytes);
 	refresh_note[0] = '\0';
 	apply_partial = 0;
+	apply_partial_note = NULL;
 	snprintf(apply_stage, sizeof apply_stage, "walidacja planu");
 	if (check_plan_security(plan_path, dir, sizeof dir, base,
 	    sizeof base, &owner, err, errlen) != 0)
@@ -2194,19 +2203,37 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 		close(fd);
 		return 5;
 	}
-	if (pm_plan_has_data_move(&dp.plan)) {
-		int moved = 0;
+	{
+		int left_resize = pm_plan_has_left_resize(&current, &dp.plan);
 
-		snprintf(apply_stage, sizeof apply_stage,
-		    "kopiowanie i weryfikacja danych partycji (MOVE)");
-		apply_partial = 1;
-		if (pm_plan_exec_moves(fd, &current, &dp.plan,
-		    device_move_progress, NULL, &moved, err, errlen) != 0) {
-			close(fd);
-			pm_disk_free(&current);
-			pm_disk_free(&final);
-			(void)write_result(plan_path, owner, 0, err);
-			return 6;
+		if (pm_plan_has_data_move(&dp.plan) || left_resize) {
+			int moved = 0;
+
+			snprintf(apply_stage, sizeof apply_stage,
+			    left_resize ?
+			    "RESIZE w lewo — etap 1/2: przenoszenie i weryfikacja danych (MOVE)" :
+			    "kopiowanie i weryfikacja danych partycji (MOVE)");
+			apply_partial = 1;
+			if (left_resize)
+				apply_partial_note =
+				    "Stan częściowy: przerwano w etapie 1/2 (MOVE); "
+				    "tablica partycji nie została zmieniona, "
+				    "etap 2/2 (GROW) nie został uruchomiony";
+			if (pm_plan_exec_moves(fd, &current, &dp.plan,
+			    device_move_progress, NULL, &moved, err, errlen) != 0) {
+				if (left_resize)
+					append_note(err, errlen, apply_partial_note);
+				close(fd);
+				pm_disk_free(&current);
+				pm_disk_free(&final);
+				(void)write_result(plan_path, owner, 0, err);
+				return 6;
+			}
+			if (left_resize)
+				apply_partial_note =
+				    "Stan częściowy: etap 1/2 (MOVE — dane przeniesione i zweryfikowane) "
+				    "zakończony; przerwano przed ukończeniem zapisu tablicy, "
+				    "etap 2/2 (GROW) nie został uruchomiony (brak automatycznego cofania)";
 		}
 	}
 	/* All shrink work happens before the partition table. Failure after
@@ -2376,9 +2403,12 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 			return apply_partial ? 6 : 5;
 		}
 	}
-	if (pm_plan_has_data_move(&dp.plan))
+	if (pm_plan_has_data_move(&dp.plan) ||
+	    pm_plan_has_left_resize(&current, &dp.plan))
 		device_move_progress(PM_MOVE_GEOMETRY, 1, 1, NULL);
 	snprintf(apply_stage, sizeof apply_stage,
+	    pm_plan_has_left_resize(&current, &dp.plan) ?
+	    "RESIZE w lewo — zapis tablicy partycji po etapie 1/2 (MOVE)" :
 	    "zapis tablicy partycji i etykiet disklabel");
 	/*
 	 * Od tego miejsca każde wyjście może oznaczać częściowy zapis:
@@ -2726,8 +2756,17 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 		(void)unlink(ffs_shrink_dump);
 		(void)rmdir(ffs_shrink_dir);
 	}
-	snprintf(apply_stage, sizeof apply_stage,
-	    "formatowanie / powiększanie systemów plików");
+	if (pm_plan_has_left_resize(&current, &dp.plan)) {
+		snprintf(apply_stage, sizeof apply_stage,
+		    "RESIZE w lewo — etap 2/2: powiększanie systemu plików (GROW)");
+		apply_partial_note =
+		    "Stan częściowy: etap 1/2 (MOVE) i zapis nowych granic zakończone; "
+		    "etap 2/2 (GROW — powiększanie systemu plików) nie powiódł się "
+		    "(brak automatycznego cofania)";
+	} else {
+		snprintf(apply_stage, sizeof apply_stage,
+		    "formatowanie / powiększanie systemów plików");
+	}
 
 	/* Operacje na systemach plików w kolejności planu. */
 	for (i = 0; i < dp.plan.count; i++) {
@@ -3059,7 +3098,8 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 	if (has_format)
 		pm_format_progress(PM_FMT_RELOAD, 92);
 	/* Ponowny odczyt i weryfikacja. */
-	if (pm_plan_has_data_move(&dp.plan))
+	if (pm_plan_has_data_move(&dp.plan) ||
+	    pm_plan_has_left_resize(&current, &dp.plan))
 		device_move_progress(PM_MOVE_FINISH, 1, 1, NULL);
 	snprintf(apply_stage, sizeof apply_stage,
 	    "ponowny odczyt i weryfikacja");
@@ -3211,6 +3251,7 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 			}
 		}
 	}
+	apply_partial_note = NULL;
 	pm_disk_free(&reloaded);
 	pm_disk_free(&current);
 	pm_disk_free(&final);

@@ -3493,9 +3493,32 @@ resize_dry_run(PmApp *app)
 			    disk->name, letter);
 		else
 			snprintf(path, sizeof path, "<partycja %s; litera wymaga weryfikacji jądra>", p->id);
-		g_string_append_printf(text, "\nDRY RUN %s: początek LBA %llu (stały), %llu → %llu sektorów.\n",
-		    p->id, (unsigned long long)pm_partition_start_lba(p),
-		    (unsigned long long)pm_partition_size_lba(p), (unsigned long long)op->size_lba);
+		if (pm_op_is_left_resize(disk, op)) {
+			uint64_t old_start = pm_partition_start_lba(p);
+			uint64_t old_size = pm_partition_size_lba(p);
+			uint64_t old_end = old_start + old_size;
+			int overlap = op->start_lba + old_size > old_start;
+
+			g_string_append_printf(text,
+			    "\nDRY RUN %s (powiększanie w lewo): początek LBA %llu → %llu (koniec LBA %llu stały), %llu → %llu sektorów.\n",
+			    p->id, (unsigned long long)old_start,
+			    (unsigned long long)op->start_lba,
+			    (unsigned long long)old_end,
+			    (unsigned long long)old_size,
+			    (unsigned long long)op->size_lba);
+			g_string_append_printf(text,
+			    "Etap 1/2 (MOVE): kopiowanie %llu sektorów z LBA %llu na LBA %llu (%s), fsync i weryfikacja sum kontrolnych.\n",
+			    (unsigned long long)old_size,
+			    (unsigned long long)old_start,
+			    (unsigned long long)op->start_lba,
+			    pm_tr(overlap ? "obszar nakładający się" : "bez nakładania"));
+			ui_string_append(text,
+			    "Etap 2/2 (GROW): zapis nowych granic i powiększenie systemu plików:\n");
+		} else {
+			g_string_append_printf(text, "\nDRY RUN %s: początek LBA %llu (stały), %llu → %llu sektorów.\n",
+			    p->id, (unsigned long long)pm_partition_start_lba(p),
+			    (unsigned long long)pm_partition_size_lba(p), (unsigned long long)op->size_lba);
+		}
 		if (ext && (shrink || op->grow_fs)) {
 			if (!shrink && app->mode != PM_MODE_IMAGE)
 				ui_string_append(text, "Najpierw zapis większych granic i weryfikacja jądra.\n");
@@ -3543,6 +3566,9 @@ resize_dry_run(PmApp *app)
 		ui_string_append(text, app->mode == PM_MODE_IMAGE ?
 		    "Zapis tablicy/disklabel w kopii obrazu → ponowny odczyt → atomowa podmiana.\n" :
 		    "Zapis tablicy/disklabel bezpośrednio przez backend doas → ponowny odczyt i weryfikacja.\n");
+		if (pm_op_is_left_resize(disk, op))
+			ui_string_append(text,
+			    "W razie błędu dalsze etapy zostaną zatrzymane z raportem rzeczywistego stanu częściowego (bez fikcyjnego cofania).\n");
 	}
 	return g_string_free(text, FALSE);
 }
@@ -4816,15 +4842,16 @@ on_delete_clicked(GtkWidget *w, gpointer data)
 
 
 struct ResizeCtx {
-	GtkWidget *grow, *after, *warning, *dialog, *spin;
-	GtkWidget *newsizelabel, *direction;
+	GtkWidget *grow, *after, *after_label, *warning, *dialog, *spin;
+	GtkWidget *newsizelabel, *direction, *left_check, *minlabel, *maxlabel;
 	GtkWidget *bdir_label, *bdir_box, *bdir_entry, *bdir_info;
 	PmApp *app;
 	PmDisk *disk;
 	PmPartition *part;
-	uint64_t current_lba, min_lba, max_lba, align_lba;
+	uint64_t start_lba, current_lba, min_lba, max_lba, align_lba;
+	uint64_t left_min_start, left_max_lba;
 	uint32_t sector_size;
-	int fs_resize;
+	int fs_resize, can_left, left_mode;
 	int ext, ffs, fat, ntfs, mounted;
 	int updating, last_growing;
 };
@@ -4924,16 +4951,18 @@ static void
 resize_spin_changed(GtkSpinButton *spin, gpointer data)
 {
 	struct ResizeCtx *ctx = data;
-	uint64_t n, snapped, delta;
-	char space[128], details[192], direction[192];
+	uint64_t n, snapped, delta, lo, hi;
+	char space[128], details[192], direction[256];
 	int growing;
 
 	if (ctx->updating)
 		return;
+	lo = ctx->left_mode ? ctx->current_lba : ctx->min_lba;
+	hi = ctx->left_mode ? ctx->left_max_lba : ctx->max_lba;
 	n = (uint64_t)gtk_spin_button_get_value(spin);
 	if (n != ctx->current_lba) {
 		snapped = pm_partition_resize_snap(ctx->disk, ctx->part, n,
-		    ctx->min_lba, ctx->max_lba);
+		    lo, hi);
 		if (snapped != n) {
 			ctx->updating = 1;
 			gtk_spin_button_set_value(spin, (double)snapped);
@@ -4949,6 +4978,50 @@ resize_spin_changed(GtkSpinButton *spin, gpointer data)
 	    sizeof details);
 	pm_tr_buffer(details, sizeof details);
 	gtk_label_set_text(GTK_LABEL(ctx->newsizelabel), details);
+	if (ctx->left_mode) {
+		uint64_t new_start = ctx->start_lba - delta;
+		uint64_t old_end = ctx->start_lba + ctx->current_lba;
+		uint64_t rem = new_start > ctx->left_min_start ?
+		    new_start - ctx->left_min_start : 0;
+
+		if (growing)
+			snprintf(direction, sizeof direction,
+			    "Powiększenie w lewo o %llu sektorów (start LBA %llu, koniec LBA %llu stały)",
+			    (unsigned long long)delta,
+			    (unsigned long long)new_start,
+			    (unsigned long long)old_end);
+		else
+			snprintf(direction, sizeof direction, "Bez zmian");
+		gtk_label_set_text(GTK_LABEL(ctx->direction), direction);
+		pm_size_details(rem * ctx->sector_size, ctx->sector_size,
+		    space, sizeof space);
+		pm_tr_buffer(space, sizeof space);
+		gtk_label_set_text(GTK_LABEL(ctx->after), space);
+		gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ctx->grow), TRUE);
+		gtk_widget_set_sensitive(ctx->grow, FALSE);
+		ctx->last_growing = growing;
+		if (ctx->bdir_label != NULL && ctx->bdir_box != NULL &&
+		    ctx->bdir_info != NULL) {
+			gtk_widget_set_visible(ctx->bdir_label, FALSE);
+			gtk_widget_set_visible(ctx->bdir_box, FALSE);
+			gtk_widget_set_visible(ctx->bdir_info, FALSE);
+		}
+		if (growing) {
+			char wmsg[512];
+			int overlap = new_start + ctx->current_lba > ctx->start_lba;
+
+			snprintf(wmsg, sizeof wmsg,
+			    "RESIZE w lewo (2 etapy, jedno APPLY): 1) MOVE — przeniesienie danych na LBA %llu z weryfikacją sum kontrolnych (%s); 2) GROW — zapis granic i powiększenie %s. W razie błędu dalsze etapy zostaną zatrzymane bez fikcyjnego cofania.",
+			    (unsigned long long)new_start,
+			    pm_tr(overlap ? "obszar nakładający się" : "bez nakładania"),
+			    ctx->part->fs);
+			gtk_label_set_text(GTK_LABEL(ctx->warning), wmsg);
+		} else {
+			gtk_label_set_text(GTK_LABEL(ctx->warning),
+			    "Wybierz większy rozmiar, aby powiększyć partycję w lewo (etap 1/2 MOVE, etap 2/2 GROW).");
+		}
+		return;
+	}
 	if (growing && ctx->ffs && ctx->part->ffs_group_bytes != 0) {
 		char fs_size[64];
 		pm_human_iec(pm_ffs_grow_size(ctx->part, n * ctx->sector_size),
@@ -5049,6 +5122,40 @@ resize_spin_changed(GtkSpinButton *spin, gpointer data)
 }
 
 
+static void
+resize_left_toggled(GtkToggleButton *btn, gpointer data)
+{
+	struct ResizeCtx *ctx = data;
+	char minb[192], maxb[192];
+	uint64_t lo, hi;
+
+	ctx->left_mode = gtk_toggle_button_get_active(btn) ? 1 : 0;
+	lo = ctx->left_mode ? ctx->current_lba : ctx->min_lba;
+	hi = ctx->left_mode ? ctx->left_max_lba : ctx->max_lba;
+	ctx->updating = 1;
+	gtk_spin_button_set_range(GTK_SPIN_BUTTON(ctx->spin),
+	    (double)lo, (double)hi);
+	gtk_spin_button_set_value(GTK_SPIN_BUTTON(ctx->spin),
+	    (double)ctx->current_lba);
+	ctx->updating = 0;
+	if (ctx->after_label != NULL)
+		gtk_label_set_text(GTK_LABEL(ctx->after_label),
+		    ctx->left_mode ?
+		    "Dostępne wolne przed partycją po zmianie:" :
+		    "Dostępne wolne za partycją po zmianie:");
+	if (ctx->minlabel != NULL && ctx->maxlabel != NULL) {
+		pm_size_details(lo * ctx->sector_size, ctx->sector_size,
+		    minb, sizeof minb);
+		pm_tr_buffer(minb, sizeof minb);
+		pm_size_details(hi * ctx->sector_size, ctx->sector_size,
+		    maxb, sizeof maxb);
+		pm_tr_buffer(maxb, sizeof maxb);
+		gtk_label_set_text(GTK_LABEL(ctx->minlabel), minb);
+		gtk_label_set_text(GTK_LABEL(ctx->maxlabel), maxb);
+	}
+	resize_spin_changed(GTK_SPIN_BUTTON(ctx->spin), ctx);
+}
+
 static gboolean
 resize_selftest_probe(gpointer data)
 {
@@ -5120,10 +5227,10 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 	GtkWidget *dialog, *grid, *spin, *grow, *label;
 	GtkWidget *minlabel, *maxlabel;
 	uint64_t minimum, maximum, before, lower, start, current, align, step;
-	uint64_t selected;
+	uint64_t selected, left_min_start = 0, left_max_lba = 0;
 	uint32_t ss;
 	size_t i, count;
-	int shrink = 0, growth = 0, ext, ffs, fat, mounted, growing;
+	int shrink = 0, growth = 0, can_left = 0, ext, ffs, fat, mounted, growing;
 	char reason[768], text[1400], now[128], min[192], max[192];
 	char free_before[128], align_info[160], where[PM_TEXT_LEN];
 	PmOperation op;
@@ -5151,7 +5258,12 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 		app_error(app, "Brak dostępnej zmiany rozmiaru", reason);
 		return;
 	}
-	if (!shrink && !growth) {
+	pm_backend_caps_probe(&caps);
+	caps.image_backend = app->mode == PM_MODE_IMAGE;
+	caps.device_backend = app->mode == PM_MODE_DEVICE;
+	can_left = pm_partition_can_resize_left(disk, part, &caps,
+	    &left_min_start, &left_max_lba, NULL, 0) == 0;
+	if (!shrink && !growth && !can_left) {
 		app_error(app, "Brak dostępnej zmiany rozmiaru", reason);
 		return;
 	}
@@ -5160,7 +5272,8 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 	ss = part->sector_size != 0 ? part->sector_size : disk->sector_size;
 	align = pm_partition_resize_alignment(disk, part);
 	/* doubles represent all sector counts exactly up to 2^53. */
-	if (maximum > 9007199254740991ULL) {
+	if (maximum > 9007199254740991ULL ||
+	    (can_left && left_max_lba > 9007199254740991ULL)) {
 		app_error(app, "Rozmiar poza zakresem GUI", "Użyj narzędzia z dokładną arytmetyką całkowitą.");
 		return;
 	}
@@ -5216,21 +5329,32 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 	step = pm_disk_alignment_lba(disk);
 	if (step == 0)
 		step = align != 0 ? align : 1;
-	spin = gtk_spin_button_new_with_range((double)minimum, (double)maximum,
+	memset(&ctx, 0, sizeof ctx);
+	ctx.can_left = can_left;
+	ctx.left_mode = can_left && !shrink && !growth;
+	ctx.start_lba = start;
+	ctx.left_min_start = left_min_start;
+	ctx.left_max_lba = left_max_lba;
+	spin = gtk_spin_button_new_with_range(
+	    ctx.left_mode ? (double)current : (double)minimum,
+	    ctx.left_mode ? (double)left_max_lba : (double)maximum,
 	    (double)step);
 	gtk_spin_button_set_digits(GTK_SPIN_BUTTON(spin), 0);
 	gtk_spin_button_set_value(GTK_SPIN_BUTTON(spin), (double)current);
 	gtk_grid_attach(GTK_GRID(grid), spin, 1, 1, 1, 1);
+	ctx.spin = spin;
 	ctx.newsizelabel = gtk_label_new("");
 	gtk_grid_attach(GTK_GRID(grid), ctx.newsizelabel, 0, 2, 2, 1);
 	gtk_grid_attach(GTK_GRID(grid), gtk_label_new("Kierunek:"), 0, 3, 1, 1);
 	ctx.direction = gtk_label_new("");
 	gtk_grid_attach(GTK_GRID(grid), ctx.direction, 1, 3, 1, 1);
-	gtk_grid_attach(GTK_GRID(grid), gtk_label_new("Dostępne wolne za partycją po zmianie:"), 0, 4, 1, 1);
+	ctx.after_label = gtk_label_new(ctx.left_mode ?
+	    "Dostępne wolne przed partycją po zmianie:" :
+	    "Dostępne wolne za partycją po zmianie:");
+	gtk_grid_attach(GTK_GRID(grid), ctx.after_label, 0, 4, 1, 1);
 	ctx.after = gtk_label_new("");
 	gtk_grid_attach(GTK_GRID(grid), ctx.after, 1, 4, 1, 1);
 	grow = gtk_check_button_new_with_label("Powiększ także system plików");
-	pm_backend_caps_probe(&caps);
 	ctx.ntfs = strcasecmp(part->fs, "NTFS") == 0 && part->fs_confirmed;
 	ctx.fs_resize = (ext && part->ext_resize_ready && pm_ext_resize_available()) ||
 	    (ctx.ntfs && pm_ntfs_resize_available()) ||
@@ -5258,6 +5382,17 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 	ctx.bdir_info = NULL;
 	if (ctx.fs_resize)
 		gtk_grid_attach(GTK_GRID(grid), grow, 0, 5, 2, 1);
+	if (can_left) {
+		ctx.left_check = gtk_check_button_new_with_label(
+		    "Powiększ w lewo (przesuń początek i powiększ system plików)");
+		gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ctx.left_check),
+		    ctx.left_mode);
+		if (!shrink && !growth)
+			gtk_widget_set_sensitive(ctx.left_check, FALSE);
+		gtk_grid_attach(GTK_GRID(grid), ctx.left_check, 0, 11, 2, 1);
+		g_signal_connect(ctx.left_check, "toggled",
+		    G_CALLBACK(resize_left_toggled), &ctx);
+	}
 	if (ffs && part->kind == PM_KIND_LABEL && app->mode != PM_MODE_IMAGE && shrink) {
 		char def_bdir[PM_TEXT_LEN];
 		GtkWidget *browse_btn;
@@ -5292,8 +5427,16 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 	gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
 	gtk_grid_attach(GTK_GRID(grid), label, 0, 7, 2, 1);
 	/* Dodatkowe, czytelne etykiety zakresu obok pól liczbowych. */
+	if (ctx.left_mode) {
+		pm_size_details(current * ss, ss, min, sizeof min);
+		pm_tr_buffer(min, sizeof min);
+		pm_size_details(left_max_lba * ss, ss, max, sizeof max);
+		pm_tr_buffer(max, sizeof max);
+	}
 	minlabel = gtk_label_new(min);
 	maxlabel = gtk_label_new(max);
+	ctx.minlabel = minlabel;
+	ctx.maxlabel = maxlabel;
 	gtk_widget_set_tooltip_text(minlabel, "Minimum geometryczne; dla ext nie jest to minimum zawartości FS.");
 	gtk_widget_set_tooltip_text(maxlabel, "Najbliższa przeszkoda lub koniec kontenera.");
 	gtk_grid_attach(GTK_GRID(grid), minlabel, 0, 8, 1, 1);
@@ -5317,9 +5460,12 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 	}
 	response = gtk_dialog_run(GTK_DIALOG(dialog));
 	if (response == GTK_RESPONSE_OK) {
+		uint64_t lo = ctx.left_mode ? current : minimum;
+		uint64_t hi = ctx.left_mode ? left_max_lba : maximum;
+
 		selected = (uint64_t)gtk_spin_button_get_value(GTK_SPIN_BUTTON(spin));
 		selected = pm_partition_resize_snap(disk, part, selected,
-		    minimum, maximum);
+		    lo, hi);
 		growing = selected > current;
 		if (selected == current) {
 			gtk_widget_destroy(dialog);
@@ -5345,10 +5491,10 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 		op.level = part->kind;
 		snprintf(op.target_id, sizeof op.target_id, "%s", part->id);
 		snprintf(op.fs, sizeof op.fs, "%s", part->fs);
-		op.start_lba = start;
+		op.start_lba = ctx.left_mode ? (start + current) - selected : start;
 		op.size_lba = selected;
-		op.grow_fs = ctx.fs_resize && growing &&
-		    gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(grow));
+		op.grow_fs = ctx.left_mode ? 1 : (ctx.fs_resize && growing &&
+		    gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(grow)));
 		if (ffs && !growing && ctx.bdir_entry != NULL) {
 			const char *bdir = gtk_entry_get_text(GTK_ENTRY(ctx.bdir_entry));
 			char berr[256] = "";
@@ -7505,7 +7651,7 @@ app_update_queue_window(PmApp *app)
 	for (i = 0; i < app->plan.count; i++) {
 		char desc[512];
 
-		pm_op_describe_translated(&app->plan.ops[i], desc, sizeof desc, pm_tr);
+		pm_op_describe_for_disk_translated(base, &app->plan.ops[i], desc, sizeof desc, pm_tr);
 		g_string_append_printf(text, "  %zu. %s\n", i + 1, desc);
 	}
 	{

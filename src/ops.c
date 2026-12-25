@@ -263,6 +263,60 @@ movable_part(const PmPartition *p)
 	    !pm_is_mbr_extended(p) && !pm_is_openbsd_container(p);
 }
 
+static int
+fs_supports_grow(const PmPartition *p, const PmBackendCaps *caps)
+{
+	if (p == NULL || p->fs[0] == '\0' || caps == NULL)
+		return 0;
+	if (strcasecmp(p->fs, "ext2") == 0 || strcasecmp(p->fs, "ext3") == 0 ||
+	    strcasecmp(p->fs, "ext4") == 0)
+		return p->ext_resize_ready && pm_ext_resize_available();
+	if (strcasecmp(p->fs, "NTFS") == 0)
+		return p->fs_confirmed && pm_ntfs_resize_available();
+	if (pm_fs_is_fat(p->fs))
+		return pm_fat_resize_available();
+	if (strcasecmp(p->fs, "ffs") == 0)
+		return !caps->image_backend && caps->growfs_available &&
+		    p->kind == PM_KIND_LABEL && pm_label_letter(p) != '\0' &&
+		    p->ffs_size_bytes != 0 && p->ffs_group_bytes != 0;
+	return pm_fs_can_grow(p->fs, caps->image_backend);
+}
+
+int
+pm_op_is_left_resize(const PmDisk *disk, const PmOperation *op)
+{
+	PmPartition *p = NULL;
+	uint64_t old_start, old_size;
+
+	if (disk == NULL || op == NULL || op->kind != PM_OP_RESIZE ||
+	    op->start_lba == 0)
+		return 0;
+	if (find_part((PmDisk *)disk, op->target_id, &p, NULL) != 0 ||
+	    p == NULL || !p->start_known || !p->size_known)
+		return 0;
+	old_start = pm_partition_start_lba(p);
+	old_size = pm_partition_size_lba(p);
+	if (op->start_lba >= old_start || op->size_lba <= old_size)
+		return 0;
+	if (old_size > UINT64_MAX - old_start ||
+	    op->size_lba > UINT64_MAX - op->start_lba)
+		return 0;
+	return op->start_lba + op->size_lba == old_start + old_size;
+}
+
+int
+pm_plan_has_left_resize(const PmDisk *disk, const PmPlan *plan)
+{
+	size_t i;
+
+	if (disk == NULL || plan == NULL)
+		return 0;
+	for (i = 0; i < plan->count; i++)
+		if (pm_op_is_left_resize(disk, &plan->ops[i]))
+			return 1;
+	return 0;
+}
+
 int
 pm_op_apply_model(PmDisk *disk, const PmOperation *op, char *err,
     size_t errlen)
@@ -869,7 +923,10 @@ pm_op_apply_model(PmDisk *disk, const PmOperation *op, char *err,
 		}
 		return 0;
 
-	case PM_OP_RESIZE:
+	case PM_OP_RESIZE: {
+		uint64_t old_start, old_size, old_end, new_start;
+		int move_left = 0;
+
 		if (find_part(disk, op->target_id, &p, &parent) != 0 ||
 		    p == NULL) {
 			snprintf(err, errlen, "Nie znaleziono partycji %s",
@@ -882,9 +939,52 @@ pm_op_apply_model(PmDisk *disk, const PmOperation *op, char *err,
 			    "rozmiaru", p->id);
 			return -1;
 		}
-		if (op->start_lba != 0 && op->start_lba != pm_partition_start_lba(p)) {
-			snprintf(err, errlen, "Przesuwanie początku wymaga przeniesienia danych; niedostępne");
+		old_start = pm_partition_start_lba(p);
+		old_size = pm_partition_size_lba(p);
+		if (old_size > UINT64_MAX - old_start) {
+			snprintf(err, errlen, "Przepełnienie geometrii partycji");
 			return -1;
+		}
+		old_end = old_start + old_size;
+		new_start = old_start;
+		if (op->start_lba != 0 && op->start_lba != old_start) {
+			if (op->start_lba > old_start ||
+			    op->size_lba <= old_size ||
+			    op->size_lba > UINT64_MAX - op->start_lba ||
+			    op->start_lba + op->size_lba != old_end) {
+				snprintf(err, errlen,
+				    "Przesuwanie początku jest obsługiwane wyłącznie "
+				    "jako powiększanie w lewo z zachowaniem końcowej "
+				    "granicy partycji");
+				return -1;
+			}
+			if (!movable_part(p) ||
+			    ((p->kind == PM_KIND_LOGICAL ||
+			    p->kind == PM_KIND_LABEL) != (parent != NULL)) ||
+			    (p->kind == PM_KIND_LABEL &&
+			    !pm_is_openbsd_container(parent))) {
+				snprintf(err, errlen,
+				    "Partycji %s nie można powiększyć w lewo "
+				    "(kontenery OpenBSD i rozszerzone nie obsługują "
+				    "przesuwania początku)", p->id);
+				return -1;
+			}
+			if (!op->grow_fs) {
+				snprintf(err, errlen,
+				    "Powiększanie w lewo wymaga jednoczesnego "
+				    "powiększenia obsługiwanego systemu plików");
+				return -1;
+			}
+			if (p->kind != PM_KIND_LABEL &&
+			    (align == 0 || op->start_lba % align != 0)) {
+				snprintf(err, errlen,
+				    "Nowy początek musi być wyrównany do %llu "
+				    "sektorów (1 MiB)",
+				    (unsigned long long)align);
+				return -1;
+			}
+			move_left = 1;
+			new_start = op->start_lba;
 		}
 		pss = p->sector_size != 0 ? p->sector_size :
 		    disk->sector_size;
@@ -1007,28 +1107,51 @@ pm_op_apply_model(PmDisk *disk, const PmOperation *op, char *err,
 			uint64_t lower = pm_partition_start_lba(parent);
 			uint64_t upper = lower + pm_partition_size_lba(parent);
 
-			if (!range_ok(pm_partition_start_lba(p), op->size_lba,
-			    lower, upper)) {
+			if (move_left) {
+				if (p->kind == PM_KIND_LABEL) {
+					uint32_t dss = disk->sector_size != 0 ?
+					    disk->sector_size : 512;
+					lower += (2 * PM_LABEL_SECTOR_BYTES +
+					    dss - 1) / dss;
+				} else if (p->kind == PM_KIND_LOGICAL) {
+					lower += align;
+				}
+			}
+			if (!range_ok(new_start, op->size_lba, lower, upper)) {
 				snprintf(err, errlen,
+				    move_left ?
+				    "Nowy zakres wykracza poza %s (lub zajmuje obszar nagłówka/EBR)" :
 				    "Nowy rozmiar wykracza poza %s", parent->id);
 				return -1;
 			}
 			for (i = 0; i < parent->child_count; i++) {
+				uint64_t cs, cl;
+
 				if (&parent->children[i] == p)
 					continue;
-				if (overlaps(pm_partition_start_lba(p),
-				    op->size_lba,
-				    pm_partition_start_lba(&parent->children[i]),
-				    pm_partition_size_lba(&parent->children[i]))) {
+				cs = pm_partition_start_lba(&parent->children[i]);
+				cl = pm_partition_size_lba(&parent->children[i]);
+				if (overlaps(new_start, op->size_lba, cs, cl) ||
+				    (move_left && p->kind == PM_KIND_LOGICAL &&
+				    ((new_start >= cs + cl &&
+				    new_start < cs + cl + align) ||
+				    (cs >= new_start + op->size_lba &&
+				    cs < new_start + op->size_lba + align)))) {
 					snprintf(err, errlen,
+					    move_left && p->kind == PM_KIND_LOGICAL ?
+					    "Nowy zakres nakłada się na %s lub jego EBR" :
 					    "Nowy rozmiar nakłada się na %s",
 					    parent->children[i].id);
 					return -1;
 				}
 			}
 		} else {
-			if (!range_ok(pm_partition_start_lba(p), op->size_lba,
-			    disk->first_usable_lba, disk->last_usable_lba + 1)) {
+			uint64_t lower = disk->first_usable_lba != 0 ?
+			    disk->first_usable_lba : align;
+
+			if (!range_ok(new_start, op->size_lba,
+			    move_left ? lower : disk->first_usable_lba,
+			    disk->last_usable_lba + 1)) {
 				snprintf(err, errlen,
 				    "Nowy rozmiar wykracza poza dysk");
 				return -1;
@@ -1036,8 +1159,7 @@ pm_op_apply_model(PmDisk *disk, const PmOperation *op, char *err,
 			for (i = 0; i < disk->part_count; i++) {
 				if (&disk->parts[i] == p)
 					continue;
-				if (overlaps(pm_partition_start_lba(p),
-				    op->size_lba,
+				if (overlaps(new_start, op->size_lba,
 				    pm_partition_start_lba(&disk->parts[i]),
 				    pm_partition_size_lba(&disk->parts[i]))) {
 					snprintf(err, errlen,
@@ -1047,8 +1169,11 @@ pm_op_apply_model(PmDisk *disk, const PmOperation *op, char *err,
 				}
 			}
 		}
+		if (move_left)
+			p->start = new_start * pss;
 		p->size = op->size_lba * pss;
 		return 0;
+	}
 
 	case PM_OP_FORMAT:
 		if (find_part(disk, op->target_id, &p, &parent) != 0 ||
@@ -1385,6 +1510,12 @@ pm_plan_validate(const PmDisk *disk, const PmPlan *plan,
 			}
 		}
 	}
+	if (pm_plan_has_left_resize(disk, plan) && plan->count != 1) {
+		snprintf(err, errlen,
+		    "Powiększanie w lewo wymaga osobnego APPLY "
+		    "(jedna operacja RESIZE w kolejce)");
+		return -1;
+	}
 	for (i = 0; i < plan->count; i++) {
 		const PmOperation *op = &plan->ops[i];
 
@@ -1462,6 +1593,15 @@ pm_plan_validate(const PmDisk *disk, const PmPlan *plan,
 		if (op->kind == PM_OP_RESIZE) {
 			PmPartition *rp = NULL;
 			(void)find_part(&sim, op->target_id, &rp, NULL);
+			if (rp != NULL && pm_op_is_left_resize(&sim, op) &&
+			    (!op->grow_fs || !fs_supports_grow(rp, caps))) {
+				snprintf(err, errlen,
+				    "System plików %s nie obsługuje powiększania w lewo "
+				    "(wymagane wsparcie MOVE i GROW)",
+				    rp->fs[0] ? rp->fs : "(brak)");
+				pm_disk_free(&sim);
+				return -1;
+			}
 			if (rp != NULL && op->size_lba < pm_partition_size_lba(rp)) {
 				PmPartition *original = NULL;
 				(void)find_part((PmDisk *)disk, op->target_id, &original, NULL);
@@ -1934,7 +2074,8 @@ pm_plan_execute_image(const char *path, const PmDisk *disk,
 		pm_disk_free(&final);
 		return -1;
 	}
-	if (pm_plan_has_data_move(plan)) {
+	if (pm_plan_has_data_move(plan) || pm_plan_has_left_resize(disk, plan)) {
+		int left_resize = pm_plan_has_left_resize(disk, plan);
 		int mfd = open(tmppath, O_RDWR | O_CLOEXEC), moved = 0;
 
 		if (mfd < 0) {
@@ -1945,7 +2086,15 @@ pm_plan_execute_image(const char *path, const PmDisk *disk,
 			return -1;
 		}
 		if (pm_plan_exec_moves(mfd, disk, plan, NULL, NULL, &moved,
-	    err, errlen) != 0) {
+		    err, errlen) != 0) {
+			if (left_resize) {
+				char detail[384];
+				snprintf(detail, sizeof detail, "%s", err);
+				snprintf(err, errlen,
+				    "RESIZE w lewo — etap 1/2 (MOVE) nie powiódł się: %s "
+				    "(etap 2/2 GROW zatrzymany; obraz źródłowy bez zmian)",
+				    detail);
+			}
 			close(mfd);
 			unlink(tmppath);
 			pm_disk_free(&final);
@@ -1956,7 +2105,7 @@ pm_plan_execute_image(const char *path, const PmDisk *disk,
 	for (i = 0; i < plan->count; i++) {
 		const PmOperation *ro = &plan->ops[i];
 		PmPartition *old = NULL, *newp = NULL;
-		int ext, shrink;
+		int ext, shrink, moved_left;
 		if (ro->kind != PM_OP_RESIZE)
 			continue;
 		(void)find_part((PmDisk *)disk, ro->target_id, &old, NULL);
@@ -1967,13 +2116,24 @@ pm_plan_execute_image(const char *path, const PmDisk *disk,
 		}
 		if (pm_is_mbr_extended(old))
 			continue;
+		moved_left = pm_op_is_left_resize(disk, ro);
 		ext = strcasecmp(old->fs, "ext2") == 0 || strcasecmp(old->fs, "ext3") == 0 || strcasecmp(old->fs, "ext4") == 0;
 		{
+			PmPartition srcp = *old;
 			int ntfs_fs = strcasecmp(old->fs, "NTFS") == 0;
 			int fat_fs = pm_fs_is_fat(old->fs) && (strcasecmp(old->fs, "FAT12") != 0 || ro->grow_fs);
 			int ext_grow = ro->grow_fs && pm_fs_can_grow(old->fs, 1);
 			int fs_resizable = ext || ntfs_fs || fat_fs || ext_grow;
 
+			if (moved_left) {
+				if (!fs_resizable || !ro->grow_fs) {
+					snprintf(err, errlen,
+					    "RESIZE w lewo — system plików %s nie obsługuje etapu 2/2 (GROW)",
+					    old->fs[0] ? old->fs : "(brak)");
+					unlink(tmppath); pm_disk_free(&final); return -1;
+				}
+				srcp.start = newp->start;
+			}
 			shrink = newp->size < old->size;
 			if (shrink) {
 				char actual[32] = "";
@@ -1993,7 +2153,16 @@ pm_plan_execute_image(const char *path, const PmDisk *disk,
 				close(fd);
 			}
 			if (fs_resizable && (shrink || ro->grow_fs) &&
-			    pm_image_resize_partition(tmppath, old, newp->size, err, errlen) != 0) {
+			    pm_image_resize_partition(tmppath, &srcp, newp->size, err, errlen) != 0) {
+				if (moved_left) {
+					char detail[384];
+					snprintf(detail, sizeof detail, "%s", err);
+					snprintf(err, errlen,
+					    "RESIZE w lewo — etap 2/2 (GROW) nie powiódł się "
+					    "po wykonaniu etapu 1/2 (MOVE) w kopii roboczej: %s "
+					    "(kopia robocza odrzucona; obraz źródłowy bez zmian)",
+					    detail);
+				}
 				unlink(tmppath); pm_disk_free(&final); return -1;
 			}
 		}
@@ -2814,6 +2983,31 @@ pm_op_describe(const PmOperation *op, char *out, size_t outlen)
 	pm_op_describe_translated(op, out, outlen, NULL);
 }
 
+void
+pm_op_describe_for_disk_translated(const PmDisk *disk, const PmOperation *op,
+    char *out, size_t outlen, const char *(*translate)(const char *))
+{
+	char size[32];
+	uint32_t ss;
+
+	if (translate == NULL)
+		translate = pm_op_identity;
+	if (out == NULL || outlen == 0)
+		return;
+	if (disk != NULL && op != NULL && pm_op_is_left_resize(disk, op)) {
+		PmPartition *p = NULL;
+		(void)find_part((PmDisk *)disk, op->target_id, &p, NULL);
+		ss = (p != NULL && p->sector_size != 0) ? p->sector_size :
+		    (disk->sector_size != 0 ? disk->sector_size : 512);
+		pm_human_iec(op->size_lba * ss, size, sizeof size);
+		snprintf(out, outlen,
+		    translate("Powiększ %s w lewo na %s (od LBA %llu): etap 1/2 MOVE (przesunięcie i weryfikacja danych), etap 2/2 GROW (powiększenie FS)"),
+		    op->target_id, size, (unsigned long long)op->start_lba);
+		return;
+	}
+	pm_op_describe_translated(op, out, outlen, translate);
+}
+
 uint64_t
 pm_partition_resize_alignment(const PmDisk *disk, const PmPartition *part)
 {
@@ -3174,6 +3368,145 @@ pm_partition_resize_limits(const PmDisk *disk, const PmPartition *part,
 }
 
 int
+pm_partition_can_resize_left(const PmDisk *disk, const PmPartition *part,
+    const PmBackendCaps *caps, uint64_t *min_start_lba, uint64_t *max_size_lba,
+    char *reason, size_t reasonlen)
+{
+	const PmPartition *siblings = NULL, *parent = NULL;
+	uint64_t align, start, current, end, lower, min_start, max_size;
+	uint32_t ss, dss;
+	size_t count = 0, i, j;
+	int found = 0;
+
+	if (min_start_lba != NULL)
+		*min_start_lba = 0;
+	if (max_size_lba != NULL)
+		*max_size_lba = 0;
+	if (reason != NULL && reasonlen > 0)
+		reason[0] = '\0';
+	if (disk == NULL || part == NULL || caps == NULL)
+		return -1;
+	if (!movable_part(part)) {
+		if (reason != NULL)
+			snprintf(reason, reasonlen,
+			    "Partycji %s nie można powiększyć w lewo",
+			    part->id);
+		return -1;
+	}
+	for (i = 0; i < disk->part_count && !found; i++) {
+		if (&disk->parts[i] == part) {
+			siblings = disk->parts;
+			count = disk->part_count;
+			found = 1;
+			break;
+		}
+		for (j = 0; j < disk->parts[i].child_count; j++) {
+			if (&disk->parts[i].children[j] == part) {
+				parent = &disk->parts[i];
+				siblings = parent->children;
+				count = parent->child_count;
+				found = 1;
+				break;
+			}
+		}
+	}
+	if (!found || siblings == NULL ||
+	    ((part->kind == PM_KIND_LOGICAL || part->kind == PM_KIND_LABEL) !=
+	    (parent != NULL)) ||
+	    (part->kind == PM_KIND_LABEL && !pm_is_openbsd_container(parent))) {
+		if (reason != NULL)
+			snprintf(reason, reasonlen,
+			    "Partycji %s nie można powiększyć w lewo",
+			    part->id);
+		return -1;
+	}
+	if (pm_partition_mounted(disk, part, NULL, 0) ||
+	    (parent != NULL && pm_partition_mounted(disk, parent, NULL, 0))) {
+		if (reason != NULL)
+			snprintf(reason, reasonlen,
+			    "Partycja %s jest zamontowana — odmontuj ją przed zmianą rozmiaru",
+			    part->id);
+		return -1;
+	}
+	if (!fs_supports_grow(part, caps)) {
+		if (reason != NULL)
+			snprintf(reason, reasonlen,
+			    "System plików %s nie obsługuje powiększania w lewo "
+			    "(wymagane wsparcie MOVE i GROW)",
+			    part->fs[0] ? part->fs : "(brak)");
+		return -1;
+	}
+	align = pm_partition_resize_alignment(disk, part);
+	if (align == 0)
+		align = 1;
+	ss = part->sector_size != 0 ? part->sector_size :
+	    (disk->sector_size != 0 ? disk->sector_size : 512);
+	dss = disk->sector_size != 0 ? disk->sector_size : 512;
+	start = pm_partition_start_lba(part);
+	current = pm_partition_size_lba(part);
+	if (current > UINT64_MAX - start)
+		return -1;
+	end = start + current;
+	if (part->kind != PM_KIND_LABEL && end % align != 0) {
+		if (reason != NULL)
+			snprintf(reason, reasonlen,
+			    "Końcowa granica partycji %s nie jest wyrównana do %llu sektorów",
+			    part->id, (unsigned long long)align);
+		return -1;
+	}
+	if (parent != NULL) {
+		lower = pm_partition_start_lba(parent);
+		if (part->kind == PM_KIND_LABEL)
+			lower += (2 * PM_LABEL_SECTOR_BYTES + dss - 1) / dss;
+		else if (part->kind == PM_KIND_LOGICAL)
+			lower += align;
+	} else {
+		lower = disk->first_usable_lba != 0 ?
+		    disk->first_usable_lba : align;
+	}
+	for (i = 0; i < count; i++) {
+		uint64_t se, bound;
+
+		if (&siblings[i] == part || !siblings[i].start_known)
+			continue;
+		se = pm_partition_start_lba(&siblings[i]) +
+		    pm_partition_size_lba(&siblings[i]);
+		if (se <= start) {
+			bound = (part->kind == PM_KIND_LOGICAL) ?
+			    se + align : se;
+			if (bound > lower)
+				lower = bound;
+		}
+	}
+	min_start = align > 1 ? pm_align_up(lower, align) : lower;
+	if (min_start >= start) {
+		if (reason != NULL)
+			snprintf(reason, reasonlen,
+			    "Przed partycją %s brak wolnego miejsca do powiększenia w lewo",
+			    part->id);
+		return -1;
+	}
+	max_size = end - min_start;
+	if (max_size <= current)
+		return -1;
+	if (strcasecmp(part->fs, "ffs") == 0) {
+		if (max_size > UINT64_MAX / ss ||
+		    pm_ffs_grow_size(part, max_size * ss) <= part->ffs_size_bytes) {
+			if (reason != NULL)
+				snprintf(reason, reasonlen,
+				    "Wolne miejsce przed %s jest zbyt małe na kolejną grupę cylindrów FFS",
+				    part->id);
+			return -1;
+		}
+	}
+	if (min_start_lba != NULL)
+		*min_start_lba = min_start;
+	if (max_size_lba != NULL)
+		*max_size_lba = max_size;
+	return 0;
+}
+
+int
 pm_plan_largest_free(const PmDisk *disk, const char *parent_id,
     PmFreeRegion *out, char *err, size_t errlen)
 {
@@ -3248,7 +3581,8 @@ pm_plan_exec_moves(int fd, const PmDisk *disk, const PmPlan *plan,
 	for (i = 0; i < plan->count; i++) {
 		const PmOperation *op = &plan->ops[i];
 
-		if (op->kind == PM_OP_MOVE || op->kind == PM_OP_TO_LOGICAL) {
+		if (op->kind == PM_OP_MOVE || op->kind == PM_OP_TO_LOGICAL ||
+		    pm_op_is_left_resize(&sim, op)) {
 			PmPartition *p = NULL, *par = NULL;
 			PmDisk chk;
 			uint64_t src, size, dst, align = pm_disk_alignment_lba(&sim);
@@ -3272,8 +3606,8 @@ pm_plan_exec_moves(int fd, const PmDisk *disk, const PmPlan *plan,
 			pm_disk_free(&chk);
 			src = pm_partition_start_lba(p);
 			size = pm_partition_size_lba(p);
-			dst = op->kind == PM_OP_MOVE ? op->start_lba :
-			    op->start_lba + align;
+			dst = op->kind == PM_OP_TO_LOGICAL ?
+			    op->start_lba + align : op->start_lba;
 			if (dst != src &&
 			    pm_image_move_range_fd(fd, src * ss, dst * ss, size * ss,
 			    progress, progress_ctx, err, errlen) != 0) {

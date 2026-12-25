@@ -98,8 +98,10 @@ int pm_free_region_actions_translated(const PmDisk *disk,
     const PmFreeRegion *reg, const char *parent_id, char *out,
     size_t outlen, const char *(*translate)(const char *));
 int pm_plan_has_data_move(const PmPlan *plan);
-/* Kopiuje i weryfikuje dane dla MOVE / TO_LOGICAL na deskryptorze dysku
- * lub obrazu (przed zapisem tablicy). */
+int pm_op_is_left_resize(const PmDisk *disk, const PmOperation *op);
+int pm_plan_has_left_resize(const PmDisk *disk, const PmPlan *plan);
+/* Kopiuje i weryfikuje dane dla MOVE / TO_LOGICAL / RESIZE w lewo na
+ * deskryptorze dysku lub obrazu (przed zapisem tablicy). */
 int pm_plan_exec_moves(int fd, const PmDisk *disk, const PmPlan *plan,
     PmMoveProgress progress, void *progress_ctx, int *moved,
     char *err, size_t errlen);
@@ -161,6 +163,9 @@ int pm_plan_load(const char *path, PmDevicePlan *out, char *err,
 void pm_op_describe(const PmOperation *op, char *out, size_t outlen);
 void pm_op_describe_translated(const PmOperation *op, char *out, size_t outlen,
     const char *(*translate)(const char *));
+void pm_op_describe_for_disk_translated(const PmDisk *disk,
+    const PmOperation *op, char *out, size_t outlen,
+    const char *(*translate)(const char *));
 
 /* Największy wolny obszar (top-level lub wewnątrz partycji LABEL). */
 int pm_plan_largest_free(const PmDisk *disk, const char *parent_id,
@@ -178,6 +183,13 @@ int pm_plan_largest_free(const PmDisk *disk, const char *parent_id,
  * obsługuje wyłącznie systemy odmontowane. */
 int pm_partition_resize_limits(const PmDisk *disk, const PmPartition *part,
     uint64_t *min_lba, uint64_t *max_lba, int *can_shrink, int *can_grow,
+    char *reason, size_t reasonlen);
+
+/* Sprawdza dostępność powiększania partycji w lewo (MOVE + GROW w jednym
+ * RESIZE/APPLY) z zachowaniem końcowej granicy. Zwraca 0 gdy możliwe,
+ * -1 gdy niedostępne (z opcjonalnym powodem w reason). */
+int pm_partition_can_resize_left(const PmDisk *disk, const PmPartition *part,
+    const PmBackendCaps *caps, uint64_t *min_start_lba, uint64_t *max_size_lba,
     char *reason, size_t reasonlen);
 
 /* Wymagane wyrównanie nowego rozmiaru (w sektorach partycji).
