@@ -2455,13 +2455,60 @@ pm_image_init(const char *path, PmScheme scheme, PmDisk *disk, char *err,
 
 /* --- formatowanie ----------------------------------------------------- */
 
+static void
+format_tail_snippet(const char *ring, size_t ring_cap, size_t pos, int wrapped,
+    char *dst, size_t dstlen)
+{
+	char linear[2048];
+	size_t len = 0, i, start = 0, out = 0;
+	int space = 1;
+
+	if (dstlen == 0)
+		return;
+	dst[0] = '\0';
+	if (ring_cap > sizeof linear)
+		ring_cap = sizeof linear;
+	if (wrapped) {
+		size_t first = ring_cap - pos;
+		memcpy(linear, ring + pos, first);
+		memcpy(linear + first, ring, pos);
+		len = ring_cap;
+	} else {
+		memcpy(linear, ring, pos);
+		len = pos;
+	}
+	for (i = 0; i < len; i++) {
+		unsigned char c = (unsigned char)linear[i];
+		if (c == '\r' || c == '\n' || c == '\t' || c < 32 || c >= 127)
+			linear[i] = ' ';
+	}
+	for (i = 0; i < len; i++) {
+		if (linear[i] == ' ') {
+			if (!space) {
+				linear[out++] = ' ';
+				space = 1;
+			}
+		} else {
+			linear[out++] = linear[i];
+			space = 0;
+		}
+	}
+	while (out > 0 && linear[out - 1] == ' ')
+		out--;
+	if (out > dstlen - 1)
+		start = out - (dstlen - 1);
+	memcpy(dst, linear + start, out - start);
+	dst[out - start] = '\0';
+}
+
 static int
 run_tool(char *const argv[], char *err, size_t errlen)
 {
 	int pipefd[2];
 	pid_t pid;
-	char out[2048];
-	size_t used = 0;
+	char ring[2048];
+	size_t pos = 0;
+	int wrapped = 0;
 	int status;
 	int timed_out = 0;
 
@@ -2495,45 +2542,86 @@ run_tool(char *const argv[], char *err, size_t errlen)
 	close(pipefd[1]);
 	for (;;) {
 		struct pollfd pfd;
+		char chunk[4096];
 		int pr;
 		ssize_t n;
 
 		pfd.fd = pipefd[0];
 		pfd.events = POLLIN;
 		pr = poll(&pfd, 1, 1800000);
+		if (pr < 0 && errno == EINTR)
+			continue;
 		if (pr <= 0) {
 			timed_out = pr == 0;
 			break;
 		}
-		if (used >= sizeof out - 1) {
-			char discard[4096];
-			n = read(pipefd[0], discard, sizeof discard);
-		} else
-			n = read(pipefd[0], out + used, sizeof out - 1 - used);
+		n = read(pipefd[0], chunk, sizeof chunk);
+		if (n < 0 && errno == EINTR)
+			continue;
 		if (n <= 0)
 			break;
-		if (used < sizeof out - 1)
-			used += (size_t)n;
+		if ((size_t)n >= sizeof ring) {
+			memcpy(ring, chunk + ((size_t)n - sizeof ring), sizeof ring);
+			pos = 0;
+			wrapped = 1;
+		} else {
+			size_t rem = sizeof ring - pos;
+			if ((size_t)n <= rem) {
+				memcpy(ring + pos, chunk, (size_t)n);
+				pos += (size_t)n;
+				if (pos == sizeof ring) {
+					pos = 0;
+					wrapped = 1;
+				}
+			} else {
+				memcpy(ring + pos, chunk, rem);
+				memcpy(ring, chunk + rem, (size_t)n - rem);
+				pos = (size_t)n - rem;
+				wrapped = 1;
+			}
+		}
 	}
-	out[used] = '\0';
 	close(pipefd[0]);
 	if (timed_out) {
 		kill(pid, SIGKILL);
-		(void)waitpid(pid, &status, 0);
+		while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+			;
 		snprintf(err, errlen, "Narzędzie przekroczyło limit czasu");
 		return -1;
 	}
-	if (waitpid(pid, &status, 0) < 0) {
+	while (waitpid(pid, &status, 0) < 0) {
+		if (errno == EINTR)
+			continue;
 		snprintf(err, errlen, "waitpid: %s", strerror(errno));
 		return -1;
 	}
 	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-		char *nl;
+		char tail[321];
 
-		while ((nl = strchr(out, '\n')) != NULL)
-			*nl = ' ';
-		snprintf(err, errlen, "Narzędzie zakończyło się błędem: %.400s",
-		    out);
+		format_tail_snippet(ring, sizeof ring, pos, wrapped,
+		    tail, sizeof tail);
+		if (WIFSIGNALED(status)) {
+			if (tail[0] != '\0')
+				snprintf(err, errlen,
+				    "Narzędzie przerwane sygnałem %d: %s",
+				    WTERMSIG(status), tail);
+			else
+				snprintf(err, errlen,
+				    "Narzędzie przerwane sygnałem %d",
+				    WTERMSIG(status));
+		} else if (WIFEXITED(status)) {
+			if (tail[0] != '\0')
+				snprintf(err, errlen,
+				    "Narzędzie zakończyło się kodem %d: %s",
+				    WEXITSTATUS(status), tail);
+			else
+				snprintf(err, errlen,
+				    "Narzędzie zakończyło się kodem %d",
+				    WEXITSTATUS(status));
+		} else {
+			snprintf(err, errlen,
+			    "Narzędzie zakończyło się błędem: %.400s", tail);
+		}
 		return -1;
 	}
 	return 0;

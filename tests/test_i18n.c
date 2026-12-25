@@ -34,6 +34,18 @@ main(void)
 	}
 	g_free(message);
 	message = pm_tr_message("Narzędzie zakończyło się błędem: EIO");
+	{
+		char *m1 = pm_tr_message("Narzędzie zakończyło się kodem 36: ENOSPC");
+		char *m2 = pm_tr_message("Narzędzie przerwane sygnałem 9: killed");
+		char *m3 = pm_tr_message("/sbin/newfs: kod wyjścia 1: disk full");
+		char *m4 = pm_tr_message("/sbin/newfs: przerwane sygnałem 15: term");
+		int ok = strcmp(m1, "The tool exited with code 36: ENOSPC") == 0 &&
+		    strcmp(m2, "The tool was killed by signal 9: killed") == 0 &&
+		    strcmp(m3, "/sbin/newfs: exit code 1: disk full") == 0 &&
+		    strcmp(m4, "/sbin/newfs: killed by signal 15: term") == 0;
+		g_free(m1); g_free(m2); g_free(m3); g_free(m4);
+		if (!ok) { g_free(message); return 17; }
+	}
 	if (strcmp(message, "The tool ended with an error: EIO") != 0)
 		return 10;
 	g_free(message);

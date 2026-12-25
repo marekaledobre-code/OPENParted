@@ -63,14 +63,15 @@ device_format_progress(unsigned stage, unsigned percent, void *arg)
 
 static int
 run_tool_cwd(char *const argv[], const char *cwd, char *out, size_t outlen,
-    int *exit_status)
+    int keep_tail, int *exit_status)
 {
-	int pipefd[2], status, timed_out = 0, read_error = 0;
+	int pipefd[2], status, timed_out = 0, read_error = 0, wrapped = 0;
 	pid_t pid;
-	size_t used = 0;
+	size_t used = 0, ring_cap = outlen > 1 ? outlen - 1 : 0;
 
-	*exit_status = -1;
-	out[0] = '\0';
+	*exit_status = -128;
+	if (outlen > 0)
+		out[0] = '\0';
 	if (pipe(pipefd) != 0)
 		return -1;
 	pid = fork();
@@ -105,8 +106,6 @@ run_tool_cwd(char *const argv[], const char *cwd, char *out, size_t outlen,
 	for (;;) {
 		struct pollfd pfd = { .fd = pipefd[0], .events = POLLIN };
 		char drain[4096];
-		char *dst = used + 1 < outlen ? out + used : drain;
-		size_t cap = used + 1 < outlen ? outlen - 1 - used : sizeof drain;
 		int pr = poll(&pfd, 1, TOOL_TIMEOUT_MS);
 		ssize_t n;
 
@@ -117,17 +116,64 @@ run_tool_cwd(char *const argv[], const char *cwd, char *out, size_t outlen,
 			read_error = pr < 0;
 			break;
 		}
-		n = read(pipefd[0], dst, cap);
-		if (n < 0 && errno == EINTR)
-			continue;
-		if (n <= 0) {
-			read_error = n < 0;
-			break;
+		if (keep_tail && ring_cap > 0) {
+			n = read(pipefd[0], drain, sizeof drain);
+			if (n < 0 && errno == EINTR)
+				continue;
+			if (n <= 0) {
+				read_error = n < 0;
+				break;
+			}
+			if ((size_t)n >= ring_cap) {
+				memcpy(out, drain + ((size_t)n - ring_cap), ring_cap);
+				used = 0;
+				wrapped = 1;
+			} else {
+				size_t rem = ring_cap - used;
+				if ((size_t)n <= rem) {
+					memcpy(out + used, drain, (size_t)n);
+					used += (size_t)n;
+					if (used == ring_cap) {
+						used = 0;
+						wrapped = 1;
+					}
+				} else {
+					memcpy(out + used, drain, rem);
+					memcpy(out, drain + rem, (size_t)n - rem);
+					used = (size_t)n - rem;
+					wrapped = 1;
+				}
+			}
+		} else {
+			char *dst = used + 1 < outlen ? out + used : drain;
+			size_t cap = used + 1 < outlen ? outlen - 1 - used : sizeof drain;
+
+			n = read(pipefd[0], dst, cap);
+			if (n < 0 && errno == EINTR)
+				continue;
+			if (n <= 0) {
+				read_error = n < 0;
+				break;
+			}
+			if (dst != drain)
+				used += (size_t)n;
 		}
-		if (dst != drain)
-			used += (size_t)n;
 	}
-	out[used] = '\0';
+	if (keep_tail && wrapped && ring_cap > 0) {
+		if (used > 0) {
+			char *tmp = malloc(ring_cap);
+			if (tmp != NULL) {
+				size_t first = ring_cap - used;
+				memcpy(tmp, out + used, first);
+				memcpy(tmp + first, out, used);
+				memcpy(out, tmp, ring_cap);
+				free(tmp);
+			}
+		}
+		out[ring_cap] = '\0';
+	} else if (outlen > 0) {
+		out[used] = '\0';
+	}
 	close(pipefd[0]);
 	if (timed_out || read_error)
 		(void)kill(pid, SIGKILL);
@@ -137,14 +183,19 @@ run_tool_cwd(char *const argv[], const char *cwd, char *out, size_t outlen,
 	}
 	if (timed_out || read_error)
 		return -1;
-	*exit_status = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+	if (WIFEXITED(status))
+		*exit_status = WEXITSTATUS(status);
+	else if (WIFSIGNALED(status))
+		*exit_status = -WTERMSIG(status);
+	else
+		*exit_status = -128;
 	return 0;
 }
 
 static int
 run_tool(char *const argv[], char *out, size_t outlen, int *exit_status)
 {
-	return run_tool_cwd(argv, NULL, out, outlen, exit_status);
+	return run_tool_cwd(argv, NULL, out, outlen, 0, exit_status);
 }
 
 static void
@@ -1158,8 +1209,9 @@ ffs_size_path(const char *path, uint64_t limit)
 static void
 summarize_tool_output(const char *out, char *dst, size_t dstlen)
 {
-	size_t n = 0;
-	int lines = 0;
+	char clean[2048];
+	size_t n = 0, start = 0;
+	int space = 1;
 	const char *p = out;
 
 	if (dstlen == 0)
@@ -1167,28 +1219,24 @@ summarize_tool_output(const char *out, char *dst, size_t dstlen)
 	dst[0] = '\0';
 	if (out == NULL)
 		return;
-	while (*p != '\0' && lines < 3 && n + 4 < dstlen) {
-		const char *start;
-		while (*p == '\r' || *p == '\n' || *p == ' ' || *p == '\t')
-			p++;
-		if (*p == '\0')
-			break;
-		start = p;
-		if (lines > 0 && n + 3 < dstlen) {
-			dst[n++] = ' ';
-			dst[n++] = '|';
-			dst[n++] = ' ';
+	while (*p != '\0' && n + 1 < sizeof clean) {
+		unsigned char c = (unsigned char)*p++;
+		if (c == '\r' || c == '\n' || c == '\t' || c == ' ' || c < 32 || c >= 127) {
+			if (!space) {
+				clean[n++] = ' ';
+				space = 1;
+			}
+		} else {
+			clean[n++] = (char)c;
+			space = 0;
 		}
-		while (*p != '\0' && *p != '\n' && *p != '\r' && n + 1 < dstlen) {
-			unsigned char c = (unsigned char)*p++;
-			dst[n++] = (c >= 32 && c < 127) ? (char)c : ' ';
-		}
-		while (*p != '\0' && *p != '\n')
-			p++;
-		if (p > start)
-			lines++;
 	}
-	dst[n] = '\0';
+	while (n > 0 && clean[n - 1] == ' ')
+		n--;
+	if (n > dstlen - 1)
+		start = n - (dstlen - 1);
+	memcpy(dst, clean + start, n - start);
+	dst[n - start] = '\0';
 }
 
 static int
@@ -1196,9 +1244,9 @@ run_tool_checked_cwd(char *const argv[], const char *cwd, char *err,
     size_t errlen)
 {
 	struct stat st;
-	char *out;
-	int status = -1;
-	char line[320];
+	char out[2048];
+	int status = -128;
+	char line[240];
 
 	if (argv == NULL || argv[0] == NULL || lstat(argv[0], &st) != 0 ||
 	    !S_ISREG(st.st_mode) || st.st_uid != 0 ||
@@ -1208,24 +1256,32 @@ run_tool_checked_cwd(char *const argv[], const char *cwd, char *err,
 		    argv != NULL && argv[0] != NULL ? argv[0] : "(brak)");
 		return -1;
 	}
-	out = calloc(1, TOOL_OUT_SIZE);
-	if (out == NULL) {
-		snprintf(err, errlen, "Brak pamięci");
-		return -1;
-	}
-	if (run_tool_cwd(argv, cwd, out, TOOL_OUT_SIZE, &status) != 0) {
+	if (run_tool_cwd(argv, cwd, out, sizeof out, 1, &status) != 0) {
 		snprintf(err, errlen, "Nie można uruchomić %s", argv[0]);
-		free(out);
 		return -1;
 	}
 	if (status != 0) {
 		summarize_tool_output(out, line, sizeof line);
-		snprintf(err, errlen, "%s: %s", argv[0],
-		    line[0] != '\0' ? line : "kod błędu");
-		free(out);
+		if (status > 0) {
+			if (line[0] != '\0')
+				snprintf(err, errlen, "%s: kod wyjścia %d: %s",
+				    argv[0], status, line);
+			else
+				snprintf(err, errlen, "%s: kod wyjścia %d",
+				    argv[0], status);
+		} else if (status > -128) {
+			if (line[0] != '\0')
+				snprintf(err, errlen, "%s: przerwane sygnałem %d: %s",
+				    argv[0], -status, line);
+			else
+				snprintf(err, errlen, "%s: przerwane sygnałem %d",
+				    argv[0], -status);
+		} else {
+			snprintf(err, errlen, "%s: %s", argv[0],
+			    line[0] != '\0' ? line : "kod błędu");
+		}
 		return -1;
 	}
-	free(out);
 	return 0;
 }
 
