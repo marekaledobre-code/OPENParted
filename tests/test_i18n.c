@@ -15,6 +15,9 @@ main(void)
 	char *message;
 	char description[256];
 	PmOperation operation = { 0 };
+	PmDisk disk = { 0 };
+	PmFreeRegion free_region = { 0 };
+	char actions[512], size_text[64];
 
 	if (mkdtemp(dir) == NULL || setenv("XDG_CONFIG_HOME", dir, 1) != 0 ||
 	    unsetenv("PM_LANG") != 0)
@@ -38,6 +41,33 @@ main(void)
 	if (strcmp(message, "The sd0a partition is mounted (/). Unmount it before growfs.") != 0)
 		return 11;
 	g_free(message);
+	message = pm_tr_message("Przenieś sd0a (1.0 MiB) na początek wolnego obszaru: LBA 2048–4095 [kopiowanie w miejscu]");
+	if (strcmp(message, "Move sd0a (1.0 MiB) to the start of the free space: LBA 2048–4095 [in-place copy]") != 0) {
+		fprintf(stderr, "move option: %s\n", message);
+		return 12;
+	}
+	g_free(message);
+	snprintf(size_text, sizeof size_text, "1.0 MiB (1048576 B, 2048 sektorów)");
+	pm_tr_buffer(size_text, sizeof size_text);
+	if (strcmp(size_text, "1.0 MiB (1048576 B, 2048 sectors)") != 0)
+		return 13;
+	disk.scheme = PM_SCHEME_GPT;
+	disk.sector_size = 512;
+	free_region.start_lba = 2048;
+	free_region.size_lba = 2048;
+	free_region.size_bytes = 1048576;
+	if (pm_free_region_actions_translated(&disk, &free_region, "", actions,
+	    sizeof actions, pm_tr) != 0 ||
+	    strstr(actions, "Free space 1.0 MiB. Possible operations:") == NULL ||
+	    strstr(actions, "create a GPT partition") == NULL)
+		return 14;
+	if (strcmp(pm_tr("<prywatna kopia FS w /tmp>"),
+	    "<private FS copy in /tmp>") != 0 ||
+	    strcmp(pm_tr("\nWalidacja: %s\n"), "\nValidation: %s\n") != 0 ||
+	    strcmp(pm_tr("Koniec"), "End") != 0 ||
+	    strcmp(pm_tr("Zapis tablicy/disklabel"),
+	    "Write partition table/disklabel") != 0)
+		return 15;
 	operation.kind = PM_OP_DELETE;
 	snprintf(operation.target_id, sizeof operation.target_id, "sd0a");
 	pm_op_describe_translated(&operation, description, sizeof description, pm_tr);

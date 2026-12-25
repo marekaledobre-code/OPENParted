@@ -92,12 +92,31 @@ ui_string_append(GString *out, const char *text)
 	return g_string_append_len(out, translated, -1);
 }
 
+static void
+ui_label_set_text(GtkLabel *label, const char *text)
+{
+	char *display = pm_tr_message(text);
+
+	gtk_label_set_text(label, display);
+	g_free(display);
+}
+
 #define snprintf ui_snprintf
 #define g_strdup_printf ui_strdup_printf
 #define g_markup_printf_escaped ui_markup_printf_escaped
 #define g_string_append_printf ui_string_append_printf
-#define gtk_label_new(text) gtk_label_new(pm_tr(text))
-#define gtk_label_set_text(label, text) gtk_label_set_text(label, pm_tr(text))
+static GtkWidget *
+ui_label_new(const char *text)
+{
+	char *display = pm_tr_message(text);
+	GtkWidget *label = gtk_label_new(display);
+
+	g_free(display);
+	return label;
+}
+
+#define gtk_label_new(text) ui_label_new(text)
+#define gtk_label_set_text(label, text) ui_label_set_text(label, text)
 #define gtk_label_set_markup(label, text) gtk_label_set_markup(label, pm_tr(text))
 #define gtk_button_new_with_label(text) gtk_button_new_with_label(pm_tr(text))
 #define gtk_button_set_label(button, text) gtk_button_set_label(button, pm_tr(text))
@@ -1129,7 +1148,7 @@ app_fill_disk_store(PmApp *app, const char *keep)
 		snprintf(scheme, sizeof scheme, "%s",
 		    d->size_known ? pm_tr(pm_scheme_name(d->scheme)) : "?");
 		snprintf(tip, sizeof tip, "%s · %s · %s%s%s", d->name,
-		    d->model[0] ? d->model : "model nieznany", size,
+		    d->model[0] ? d->model : pm_tr("model nieznany"), size,
 		    d->has_disklabel ? " · disklabel" : "",
 		    d->note[0] ? "\n" : "");
 		if (d->note[0]) {
@@ -1196,17 +1215,17 @@ app_fill_part_store(PmApp *app, const PmDisk *disk)
 			strlcat(flags, pm_tr("z mountu"), sizeof flags);
 		}
 		snprintf(tip, sizeof tip, "%s · %s · %s · rozmiar: %s%s%s",
-		    p->id, p->type[0] ? p->type : "—",
+		    p->id, p->type[0] ? pm_tr(p->type) : "—",
 		    pm_kind_name(p->kind), size,
 		    p->mount[0] ? " · " : "", p->mount);
 		gtk_tree_store_append(app->part_store, &iter, NULL);
 		gtk_tree_store_set(app->part_store, &iter,
 		    PCOL_ID, p->id,
-		    PCOL_TYPE, p->type[0] ? p->type : "—",
+		    PCOL_TYPE, p->type[0] ? pm_tr(p->type) : "—",
 		    PCOL_START, start,
 		    PCOL_END, end,
 		    PCOL_SIZE, size,
-		    PCOL_FS, pm_partition_fs_display(p),
+		    PCOL_FS, pm_tr(pm_partition_fs_display(p)),
 		    PCOL_MOUNT, p->mount[0] ? p->mount : "—",
 		    PCOL_KIND, pm_kind_name(p->kind),
 		    PCOL_FLAGS, flags[0] ? flags : "—",
@@ -1233,17 +1252,17 @@ app_fill_part_store(PmApp *app, const PmDisk *disk)
 			if (c->from_mount)
 				strlcat(cflags, pm_tr("z mountu"), sizeof cflags);
 			snprintf(tip, sizeof tip, "%s · %s · %s · rozmiar: %s%s%s",
-			    c->id, c->type[0] ? c->type : "—",
+			    c->id, c->type[0] ? pm_tr(c->type) : "—",
 			    pm_kind_name(c->kind), csize,
 			    c->mount[0] ? " · " : "", c->mount);
 			gtk_tree_store_append(app->part_store, &child, &iter);
 			gtk_tree_store_set(app->part_store, &child,
 			    PCOL_ID, c->id,
-			    PCOL_TYPE, c->type[0] ? c->type : "—",
+			    PCOL_TYPE, c->type[0] ? pm_tr(c->type) : "—",
 			    PCOL_START, cstart,
 			    PCOL_END, cend,
 			    PCOL_SIZE, csize,
-			    PCOL_FS, pm_partition_fs_display(c),
+			    PCOL_FS, pm_tr(pm_partition_fs_display(c)),
 			    PCOL_MOUNT, c->mount[0] ? c->mount : "—",
 			    PCOL_KIND, pm_kind_name(c->kind),
 			    PCOL_FLAGS, cflags[0] ? cflags : "—",
@@ -1261,7 +1280,7 @@ app_update_details_disk(PmApp *app, const PmDisk *d)
 
 	format_value(d->size, d->size_known, size, sizeof size);
 	if (d->model[0] != '\0')
-		snprintf(type, sizeof type, "%s (%s)", d->model, d->bus);
+		snprintf(type, sizeof type, "%s (%s)", pm_tr(d->model), pm_tr(d->bus));
 	else
 		snprintf(type, sizeof type, "%s", d->bus);
 	snprintf(flags, sizeof flags, "%s · %zu partycji", d->dev,
@@ -1271,7 +1290,7 @@ app_update_details_disk(PmApp *app, const PmDisk *d)
 		strlcat(flags, d->duid, sizeof flags);
 	}
 	if (d->label[0] != '\0') {
-		strlcat(flags, " · etykieta: ", sizeof flags);
+		strlcat(flags, pm_tr(" · etykieta: "), sizeof flags);
 		strlcat(flags, d->label, sizeof flags);
 	}
 	set_detail(app, DET_OBJECT, d->virtual_disk ? "Dysk wirtualny"
@@ -1846,9 +1865,9 @@ on_map_select(const char *id, gpointer user_data)
 			{
 				PmDisk *dd = app_display_disk(app);
 				char acts[512] = "";
-				if (dd != NULL && pm_free_region_actions(dd,
+				if (dd != NULL && pm_free_region_actions_translated(dd,
 				    &app->selected_free, app->selected_free_parent,
-				    acts, sizeof acts) == 0 && acts[0] != '\0') {
+				    acts, sizeof acts, pm_tr) == 0 && acts[0] != '\0') {
 					app_set_status(app, "%s", acts);
 				} else {
 					pm_human_iec(app->selected_free.size_bytes, human, sizeof human);
@@ -2870,7 +2889,7 @@ selftest_run(gpointer user_data)
 				    strstr(dry, "/usr/local/sbin/ntfsresize") != NULL ||
 				    strstr(dry, "BPB/FSInfo") != NULL;
 				ST_CHECK(fs_seq_ok && strstr(dry, "DRY RUN") &&
-				    strstr(dry, "Zapis tablicy/disklabel"),
+				    strstr(dry, pm_tr("Zapis tablicy/disklabel")),
 				    "RESIZE GUI Dry Run contains FS and table sequence");
 				g_free(dry);
 				int result = app_apply_plan(app, 1, 0);
@@ -3467,7 +3486,8 @@ resize_dry_run(PmApp *app)
 		ext = strcasecmp(p->fs, "ext2") == 0 || strcasecmp(p->fs, "ext3") == 0 || strcasecmp(p->fs, "ext4") == 0;
 		letter = pm_partition_device_letter(p);
 		if (app->mode == PM_MODE_IMAGE)
-			snprintf(path, sizeof path, "<prywatna kopia FS w /tmp>");
+			snprintf(path, sizeof path, "%s",
+			    pm_tr("<prywatna kopia FS w /tmp>"));
 		else if (letter != '\0')
 			snprintf(path, sizeof path, ext ? "/dev/%s%c" : "/dev/r%s%c",
 			    disk->name, letter);
@@ -4391,7 +4411,7 @@ on_create_clicked(GtkWidget *w, gpointer data)
 	ctx.dialog = dialog = gtk_dialog_new_with_buttons(pm_tr("Nowa partycja"),
 	    GTK_WINDOW(app->window), GTK_DIALOG_MODAL |
 	    GTK_DIALOG_DESTROY_WITH_PARENT,
-	    pm_tr("Anuluj"), GTK_RESPONSE_CANCEL, "Dodaj do kolejki",
+	    pm_tr("Anuluj"), GTK_RESPONSE_CANCEL, pm_tr("Dodaj do kolejki"),
 	    GTK_RESPONSE_OK, NULL);
 	grid = gtk_grid_new();
 	gtk_grid_set_row_spacing(GTK_GRID(grid), 8);
@@ -4536,7 +4556,8 @@ on_create_clicked(GtkWidget *w, gpointer data)
 		    (logical_default ? parent_ext_id : "");
 
 		pm_human_iec(free_reg.size_bytes, human, sizeof human);
-		(void)pm_free_region_actions(disk, &free_reg, par_id, acts, sizeof acts);
+		(void)pm_free_region_actions_translated(disk, &free_reg,
+		    par_id, acts, sizeof acts, pm_tr);
 		gtk_label_set_markup(GTK_LABEL(free_label),
 		    g_markup_printf_escaped(
 		    "<span size='small'>Wolne miejsce: %s, LBA %llu–%llu. "
@@ -4926,6 +4947,7 @@ resize_spin_changed(GtkSpinButton *spin, gpointer data)
 
 	pm_size_details(n * ctx->sector_size, ctx->sector_size, details,
 	    sizeof details);
+	pm_tr_buffer(details, sizeof details);
 	gtk_label_set_text(GTK_LABEL(ctx->newsizelabel), details);
 	if (growing && ctx->ffs && ctx->part->ffs_group_bytes != 0) {
 		char fs_size[64];
@@ -4946,6 +4968,7 @@ resize_spin_changed(GtkSpinButton *spin, gpointer data)
 
 	pm_size_details((ctx->max_lba > n ? ctx->max_lba - n : 0) *
 	    ctx->sector_size, ctx->sector_size, space, sizeof space);
+	pm_tr_buffer(space, sizeof space);
 	gtk_label_set_text(GTK_LABEL(ctx->after), space);
 
 	/* Powiększenie domyślnie obejmuje obsługiwany FS. Jawne odznaczenie
@@ -5159,9 +5182,13 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 	}
 	before = start >= lower ? start - lower : 0;
 	pm_size_details(part->size, ss, now, sizeof now);
+	pm_tr_buffer(now, sizeof now);
 	pm_size_details(maximum * ss, ss, max, sizeof max);
+	pm_tr_buffer(max, sizeof max);
 	pm_size_details(minimum * ss, ss, min, sizeof min);
+	pm_tr_buffer(min, sizeof min);
 	pm_size_details(before * ss, ss, free_before, sizeof free_before);
+	pm_tr_buffer(free_before, sizeof free_before);
 	snprintf(align_info, sizeof align_info,
 	    "Zakres: %llu..%llu sektorów, wyrównanie %llu sektorów%s",
 	    (unsigned long long)minimum, (unsigned long long)maximum,
@@ -5604,7 +5631,7 @@ on_format_clicked(GtkWidget *w, gpointer data)
 	dialog = gtk_dialog_new_with_buttons(pm_tr("Formatowanie partycji"),
 	    GTK_WINDOW(app->window), GTK_DIALOG_MODAL |
 	    GTK_DIALOG_DESTROY_WITH_PARENT,
-	    pm_tr("Anuluj"), GTK_RESPONSE_CANCEL, "Dodaj do kolejki",
+	    pm_tr("Anuluj"), GTK_RESPONSE_CANCEL, pm_tr("Dodaj do kolejki"),
 	    GTK_RESPONSE_OK, NULL);
 	grid = gtk_grid_new();
 	gtk_grid_set_row_spacing(GTK_GRID(grid), 8);
@@ -5662,10 +5689,10 @@ on_format_clicked(GtkWidget *w, gpointer data)
 			if (unavailable->len > 0)
 				ui_string_append(unavailable, ", ");
 			g_string_append_printf(unavailable, "%s (%s)", fs[i].label,
-			    !tool ? "brak narzędzia" : !strcmp(fs[i].id, "xfs") ?
+			    pm_tr(!tool ? "brak narzędzia" : !strcmp(fs[i].id, "xfs") ?
 			    "minimum 300 MiB" : pm_fs_foreign_ufs(fs[i].id) ?
 			    "minimum 8 MiB, wielokrotność 4 KiB" :
-			    "nieobsługiwany rozmiar partycji lub sektora");
+			    "nieobsługiwany rozmiar partycji lub sektora"));
 			continue;
 		}
 		gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(combo),
@@ -5703,7 +5730,7 @@ on_format_clicked(GtkWidget *w, gpointer data)
 		    format_reason(type, disk->scheme) :
 		    "Dostępne formaty odpowiadają typowi partycji.");
 	else
-		g_string_prepend(unavailable, "Niedostępne: ");
+		g_string_prepend(unavailable, pm_tr("Niedostępne: "));
 	gtk_label_set_text(GTK_LABEL(note), unavailable->str);
 	g_string_free(unavailable, TRUE);
 	gtk_grid_attach(GTK_GRID(grid), note, 0, 3, 2, 1);
@@ -5928,6 +5955,8 @@ app_update_plan_bar(PmApp *app)
 		return;
 	}
 	valid = app_validate_plan(app, &app->plan, err, sizeof err) == 0;
+	if (!valid)
+		pm_tr_buffer(err, sizeof err);
 	if (valid)
 		snprintf(text, sizeof text,
 		    "Plan zmian: %zu operacji · walidacja OK · zapis po "
@@ -7422,8 +7451,8 @@ queue_append_parts(GString *text, const PmDisk *disk)
 	}
 	g_string_append_printf(text, "  %s · %s · %s · %s\n",
 	    disk->name, pm_tr(pm_scheme_name(disk->scheme)),
-	    disk->size_known ? "rozmiar znany" : "rozmiar nieznany",
-	    disk->write_allowed ? "odczyt kompletny" : "odczyt NIEKOMPLETNY");
+	    pm_tr(disk->size_known ? "rozmiar znany" : "rozmiar nieznany"),
+	    pm_tr(disk->write_allowed ? "odczyt kompletny" : "odczyt NIEKOMPLETNY"));
 	if (disk->part_count == 0) {
 		ui_string_append(text, "  (brak partycji)\n");
 		return;
@@ -7435,19 +7464,19 @@ queue_append_parts(GString *text, const PmDisk *disk)
 		pm_human_iec(p->size, sz, sizeof sz);
 		g_string_append_printf(text,
 		    "  %-10s %-14s %-8s %-10s %s%s%s\n",
-		    p->id, p->type[0] ? p->type : "—",
-		    pm_partition_fs_display(p), sz,
+		    p->id, p->type[0] ? pm_tr(p->type) : "—",
+		    pm_tr(pm_partition_fs_display(p)), sz,
 		    p->mount[0] ? "mount=" : "",
 		    p->mount[0] ? p->mount : "",
-		    p->from_mount ? " (z mountu)" : "");
+		    p->from_mount ? pm_tr(" (z mountu)") : "");
 		for (j = 0; j < p->child_count; j++) {
 			const PmPartition *c = &p->children[j];
 
 			pm_human_iec(c->size, sz, sizeof sz);
 			g_string_append_printf(text,
 			    "    %-10s %-14s %-8s %-10s %s%s\n",
-			    c->id, c->type[0] ? c->type : "—",
-			    pm_partition_fs_display(c), sz,
+			    c->id, c->type[0] ? pm_tr(c->type) : "—",
+			    pm_tr(pm_partition_fs_display(c)), sz,
 			    c->mount[0] ? "mount=" : "",
 			    c->mount[0] ? c->mount : "");
 		}
@@ -7486,9 +7515,11 @@ app_update_queue_window(PmApp *app)
 	}
 	valid = app->plan.count > 0 &&
 	    app_validate_plan(app, &app->plan, err, sizeof err) == 0;
+	if (app->plan.count > 0 && !valid)
+		pm_tr_buffer(err, sizeof err);
 	g_string_append_printf(text, "\nWalidacja: %s\n",
-	    valid ? "OK — geometria poprawna; kontrole danych przed zapisem" :
-	    (app->plan.count == 0 ? "brak operacji" : err));
+	    valid ? pm_tr("OK — geometria poprawna; kontrole danych przed zapisem") :
+	    (app->plan.count == 0 ? pm_tr("brak operacji") : err));
 	if (valid && base != NULL) {
 		ui_string_append(text, "\nSTAN PO (symulacja):\n");
 		if (app->view_valid)

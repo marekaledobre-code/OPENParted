@@ -134,6 +134,7 @@ format_end(const char *p)
 	return *p != '\0' && strchr("diuoxXfFeEgGaAcsp", *p) != NULL ? p + 1 : NULL;
 }
 
+/* shortcut: values containing the next literal may not match; use message IDs if observed. */
 static char *
 match_format(const char *pattern, const char *english, const char *text)
 {
@@ -200,7 +201,7 @@ match_format(const char *pattern, const char *english, const char *text)
 		} else if (*p == '%' && (end = format_end(p)) != NULL) {
 			if (index == count)
 				goto done;
-			g_string_append(out, capture[index++]);
+			g_string_append(out, pm_tr(capture[index++]));
 			p = end;
 		} else {
 			g_string_append_c(out, *p++);
@@ -225,7 +226,8 @@ char *
 pm_tr_message(const char *text)
 {
 	const char *direct;
-	size_t i;
+	char *best = NULL;
+	size_t i, best_len = 0;
 
 	if (text == NULL)
 		return g_strdup("");
@@ -237,12 +239,31 @@ pm_tr_message(const char *text)
 		const char *percent = strchr(pattern, '%');
 		char *result;
 
-		if (percent == NULL || percent - pattern < 3 ||
+		if (percent == NULL ||
 		    strncmp(pattern, text, (size_t)(percent - pattern)) != 0)
 			continue;
 		result = match_format(pattern, translations[i].en, text);
-		if (result != NULL)
-			return result;
+		if (result != NULL) {
+			size_t len = strlen(pattern);
+			if (len > best_len) {
+				g_free(best);
+				best = result;
+				best_len = len;
+			} else
+				g_free(result);
+		}
 	}
-	return g_strdup(text);
+	return best != NULL ? best : g_strdup(text);
+}
+
+void
+pm_tr_buffer(char *text, size_t size)
+{
+	char *display;
+
+	if (text == NULL || size == 0)
+		return;
+	display = pm_tr_message(text);
+	snprintf(text, size, "%s", display);
+	g_free(display);
 }

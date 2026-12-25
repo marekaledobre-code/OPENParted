@@ -524,6 +524,7 @@ draw_absolute(PmMap *map, cairo_t *cr, int width, int height)
 		    strcmp(p->id, map->selected) == 0);
 		add_seg(map, x, y_outer, w, h_outer, p, 0);
 		pm_size_details(p->size, p->sector_size, sizebuf, sizeof sizebuf);
+		pm_tr_buffer(sizebuf, sizeof sizebuf);
 		set_segment_ink(p);
 		if (w > 118)
 			draw_text_center(cr, x + w / 2,
@@ -558,8 +559,8 @@ draw_absolute(PmMap *map, cairo_t *cr, int width, int height)
 				char heading[96];
 
 				snprintf(heading, sizeof heading, "%s — %s", p->id,
-				    pm_is_mbr_extended(p) ? "partycje logiczne EBR" :
-				    "partycje disklabel OpenBSD");
+				    pm_tr(pm_is_mbr_extended(p) ? "partycje logiczne EBR" :
+				    "partycje disklabel OpenBSD"));
 				set_map_ink();
 				cairo_select_font_face(cr, "DejaVu Sans",
 				    CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
@@ -709,8 +710,8 @@ draw_proportional(PmMap *map, cairo_t *cr, int width, int height)
 	cairo_stroke(cr);
 	cairo_set_dash(cr, NULL, 0, 0);
 	draw_text_center_ink(cr, width / 2.0, y + h + 20.0, usable - 12,
-	    "położenie partycji nieznane — pasek pokazuje tylko proporcje "
-	    "rozmiarów", 9.0, 0);
+	    pm_tr("położenie partycji nieznane — pasek pokazuje tylko proporcje "
+	    "rozmiarów"), 9.0, 0);
 }
 
 static gboolean
@@ -841,15 +842,17 @@ on_query_tooltip(GtkWidget *widget, gint x, gint y, gboolean keyboard_mode,
 		pm_size_details(p->start, p->sector_size, startbuf, sizeof startbuf);
 	else
 		snprintf(startbuf, sizeof startbuf, "%s", pm_tr("nieznany"));
+	pm_tr_buffer(startbuf, sizeof startbuf);
 	if (p->size_known)
 		pm_size_details(p->size, p->sector_size, sizebuf, sizeof sizebuf);
 	else
 		snprintf(sizebuf, sizeof sizebuf, "%s", pm_tr("nieznany"));
+	pm_tr_buffer(sizebuf, sizeof sizebuf);
 	snprintf(cat, sizeof cat, "%s", pm_part_category(p));
 	markup = g_markup_printf_escaped(
 	    pm_tr("<b>%s</b>\nTyp: %s\nKategoria: %s\nSystem plików: %s\n"
 	    "Rozmiar: %s\nPoczątek: %s\nPunkt montowania: %s\nPoziom: %s"),
-	    p->id, p->type[0] ? p->type : "—", pm_tr(cat),
+	    p->id, p->type[0] ? pm_tr(p->type) : "—", pm_tr(cat),
 	    p->fs[0] ? p->fs : "—", sizebuf, startbuf,
 	    p->mount[0] ? p->mount : "—",
 	    p->kind == PM_KIND_LABEL ? pm_tr("partycja disklabel") :

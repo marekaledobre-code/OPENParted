@@ -94,6 +94,9 @@ int pm_move_options(const PmDisk *disk, const PmPartition *part,
 /* Opis operacji możliwych do wykonania w wybranym wolnym obszarze. */
 int pm_free_region_actions(const PmDisk *disk, const PmFreeRegion *reg,
     const char *parent_id, char *out, size_t outlen);
+int pm_free_region_actions_translated(const PmDisk *disk,
+    const PmFreeRegion *reg, const char *parent_id, char *out,
+    size_t outlen, const char *(*translate)(const char *));
 int pm_plan_has_data_move(const PmPlan *plan);
 /* Kopiuje i weryfikuje dane dla MOVE / TO_LOGICAL na deskryptorze dysku
  * lub obrazu (przed zapisem tablicy). */

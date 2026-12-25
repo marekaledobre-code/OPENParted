@@ -24,6 +24,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2762,7 +2763,7 @@ pm_op_describe_translated(const PmOperation *op, char *out, size_t outlen,
 		snprintf(out, outlen,
 		    translate("Utwórz %s: %s, start LBA %llu, rozmiar %s%s%s"),
 		    op->level == PM_KIND_LABEL ? translate("partycję disklabel") :
-		    translate("partycję"), op->type,
+		    translate("partycję"), translate(op->type),
 		    (unsigned long long)op->start_lba, size,
 		    op->fs[0] != '\0' ? ", fs " : "",
 		    op->fs);
@@ -3588,9 +3589,12 @@ pm_move_options(const PmDisk *disk, const PmPartition *part,
 			    (unsigned long long)cand[k],
 			    (unsigned long long)(cand[k] + psz - 1));
 			snprintf(o->text, sizeof o->text,
-			    "Przenieś %s (%s) na %s wolnego obszaru: %s%s", part->id, sz,
+			    o->overlap ?
+			    "Przenieś %s (%s) na %s wolnego obszaru: %s [kopiowanie w miejscu]" :
+			    "Przenieś %s (%s) na %s wolnego obszaru: %s",
+			    part->id, sz,
 			    k == 0 && nc > 1 ? "początek" : (cand[k] == pm_align_up(ms, align) ? "początek" : "koniec"),
-			    loc, o->overlap ? " [kopiowanie w miejscu]" : "");
+			    loc);
 			snprintf(o->detail, sizeof o->detail,
 			    "Dane partycji %s (%s) zostaną skopiowane na %s i zweryfikowane "
 			    "skrótem; dopiero potem zapisana zostanie nowa tablica "
@@ -3608,23 +3612,39 @@ pm_move_options(const PmDisk *disk, const PmPartition *part,
 	return (int)n;
 }
 
+static void
+append_action(char *out, size_t outlen,
+    const char *(*translate)(const char *), const char *fmt, ...)
+{
+	va_list args;
+	size_t len = strlen(out);
+
+	if (len + 1 >= outlen)
+		return;
+	va_start(args, fmt);
+	vsnprintf(out + len, outlen - len, translate(fmt), args);
+	va_end(args);
+}
+
 int
-pm_free_region_actions(const PmDisk *disk, const PmFreeRegion *reg,
-    const char *parent_id, char *out, size_t outlen)
+pm_free_region_actions_translated(const PmDisk *disk,
+    const PmFreeRegion *reg, const char *parent_id, char *out,
+    size_t outlen, const char *(*translate)(const char *))
 {
 	PmReorgOption ro[4];
 	PmPartition *par = NULL;
 	char sz[32];
-	size_t i, l;
+	size_t i;
 	int prim, has_ext = 0, nre;
 	uint64_t align;
 
-#define ACT(...) do { l = strlen(out); if (l + 1 < outlen) \
-	snprintf(out + l, outlen - l, __VA_ARGS__); } while (0)
+#define ACT(...) append_action(out, outlen, translate, __VA_ARGS__)
 
 	if (disk == NULL || reg == NULL || out == NULL || outlen == 0)
 		return -1;
 	out[0] = '\0';
+	if (translate == NULL)
+		translate = pm_op_identity;
 	align = pm_disk_alignment_lba(disk);
 	pm_human_iec(reg->size_bytes, sz, sizeof sz);
 	ACT("Wolne miejsce %s. Możliwe operacje:", sz);
@@ -3709,4 +3729,12 @@ pm_free_region_actions(const PmDisk *disk, const PmFreeRegion *reg,
 	}
 #undef ACT
 	return 0;
+}
+
+int
+pm_free_region_actions(const PmDisk *disk, const PmFreeRegion *reg,
+    const char *parent_id, char *out, size_t outlen)
+{
+	return pm_free_region_actions_translated(disk, reg, parent_id,
+	    out, outlen, NULL);
 }
