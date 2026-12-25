@@ -1167,7 +1167,7 @@ scenario_delete_last_label(void)
 	ms = mib_lba(&disk);
 	cstart = 2048;
 	csize = 16 * ms;
-	astart = cstart;
+	astart = pm_align_up(cstart + 2, ms);
 	asize = 4 * ms;
 	bstart = astart + asize;
 	bsize = 4 * ms;
@@ -1181,6 +1181,12 @@ scenario_delete_last_label(void)
 	op_create(&op, PM_KIND_LABEL, "disklabel", "", bstart, bsize, "ffs");
 	snprintf(op.parent_id, sizeof op.parent_id, "MBR 0");
 	(void)pm_plan_add(&plan, &op, err, sizeof err);
+	for (uint64_t sector = 0; sector < 2; sector++) {
+		plan.ops[1].start_lba = cstart + sector;
+		check(validate(&disk, &plan, err, sizeof err) != 0,
+		    "LASTLABEL: odrzucono zajęcie sektora startowego lub disklabel");
+	}
+	plan.ops[1].start_lba = astart;
 	check(validate(&disk, &plan, err, sizeof err) == 0,
 	    "LASTLABEL: walidacja kontenera z dwiema partycjami");
 	check(apply_plan(path, &disk, &plan, err, sizeof err) == 0,

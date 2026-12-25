@@ -11,7 +11,7 @@
  *
  *   DELETE MBR 0
  *   CREATE MBR 0  OpenBSD   2048 / 1048576  (512 MiB)
- *   CREATE disklabel a      2048 / 1048576  ffs
+ *   CREATE disklabel a      4096 / 1046528  ffs
  *   FORMAT a                ffs
  *   CREATE MBR 1  FAT32   1050624 / 2897920 (1415 MiB)
  *   FORMAT MBR 1            FAT32
@@ -43,6 +43,8 @@
 #define TOTAL_SECTORS	3948544ULL
 #define CONT_START	2048ULL
 #define CONT_SIZE	1048576ULL		/* 512 MiB */
+#define A_START		4096ULL		/* 1 MiB after the container start */
+#define A_SIZE		(CONT_START + CONT_SIZE - A_START)
 #define FAT_START	1050624ULL
 #define FAT_SIZE	2897920ULL		/* 1415 MiB */
 
@@ -146,7 +148,7 @@ build_plan(PmPlan *plan, PmDisk *disk, char *err, size_t errlen)
 		return -1;
 
 	/* Po DELETE nowy kontener dostaje slot 0 -> id "MBR 0". */
-	op_create(&op, PM_KIND_LABEL, "disklabel", "", CONT_START, CONT_SIZE,
+	op_create(&op, PM_KIND_LABEL, "disklabel", "", A_START, A_SIZE,
 	    "ffs", "MBR 0");
 	if (pm_plan_add(plan, &op, err, errlen) != 0)
 		return -1;
@@ -307,10 +309,10 @@ main(int argc, char **argv)
 	    pm_partition_start_lba(cont) == CONT_START &&
 	    pm_partition_size_lba(cont) == CONT_SIZE,
 	    "odczyt: MBR 0 = OpenBSD 0xa6, LBA 2048+1048576 (512 MiB)");
-	check(a != NULL && pm_partition_start_lba(a) == CONT_START &&
-	    pm_partition_size_lba(a) == CONT_SIZE &&
+	check(a != NULL && pm_partition_start_lba(a) == A_START &&
+	    pm_partition_size_lba(a) == A_SIZE &&
 	    strcmp(a->fs, "ffs") == 0,
-	    "odczyt: disklabel a = ffs, LBA 2048+1048576");
+	    "odczyt: disklabel a = ffs, LBA 4096+1046528");
 	check(fat != NULL && fat->mbr_type == 0x0c &&
 	    pm_partition_start_lba(fat) == FAT_START &&
 	    pm_partition_size_lba(fat) == FAT_SIZE,
@@ -386,10 +388,10 @@ main(int argc, char **argv)
 		check(DL_GETBSTART(&dl) == CONT_START &&
 		    DL_GETBEND(&dl) == CONT_START + CONT_SIZE,
 		    "disklabel: boundstart/boundend kontenera OpenBSD");
-		check(DL_GETPOFFSET(&dl.d_partitions[0]) == CONT_START &&
-		    DL_GETPSIZE(&dl.d_partitions[0]) == CONT_SIZE &&
+		check(DL_GETPOFFSET(&dl.d_partitions[0]) == A_START &&
+		    DL_GETPSIZE(&dl.d_partitions[0]) == A_SIZE &&
 		    dl.d_partitions[0].p_fstype == FS_BSDFFS,
-		    "disklabel: a = 4.2BSD 2048+1048576");
+		    "disklabel: a = 4.2BSD 4096+1046528");
 		check(DL_GETPOFFSET(&dl.d_partitions[8]) == FAT_START &&
 		    DL_GETPSIZE(&dl.d_partitions[8]) == FAT_SIZE &&
 		    dl.d_partitions[8].p_fstype == FS_MSDOS,

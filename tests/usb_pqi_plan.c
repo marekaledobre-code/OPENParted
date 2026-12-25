@@ -18,6 +18,8 @@
 
 #define CONT_START	2048ULL
 #define CONT_SIZE	1048576ULL
+#define A_START		4096ULL		/* 1 MiB after the container start */
+#define A_SIZE		(CONT_START + CONT_SIZE - A_START)
 #define FAT_START	1050624ULL
 #define FAT_SIZE	2897920ULL
 
@@ -88,7 +90,7 @@ main(int argc, char **argv)
 	    NULL);
 	if (pm_plan_add(&plan, &op, err, sizeof err) != 0)
 		goto fail;
-	op_create(&op, PM_KIND_LABEL, "disklabel", CONT_START, CONT_SIZE,
+	op_create(&op, PM_KIND_LABEL, "disklabel", A_START, A_SIZE,
 	    "ffs", "MBR 0");
 	if (pm_plan_add(&plan, &op, err, sizeof err) != 0)
 		goto fail;
