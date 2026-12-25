@@ -19,14 +19,30 @@
  * "inet"; dla lokalnego gniazda unix (:99) nie jest dodawana wcale.
  */
 #include "pm_gui.h"
+#include "pm_i18n.h"
 
 #include <errno.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
 static int theme_warnings;
+
+static int
+ui_fprintf(FILE *out, const char *fmt, ...)
+{
+	va_list args;
+	int n;
+
+	va_start(args, fmt);
+	n = vfprintf(out, pm_tr(fmt), args);
+	va_end(args);
+	return n;
+}
+
+#define fprintf ui_fprintf
 
 /*
  * Motyw systemowy GTK 3.24 generuje setki ostrzeżeń parsera CSS o Wycofanych
@@ -129,7 +145,7 @@ static void
 usage(FILE *out)
 {
 	fprintf(out,
-	    "Menedżer partycji OpenBSD 0.4\n"
+	    "Menedżer partycji OpenBSD 0.5.0\n"
 	    "Użycie: openbsd-partition-manager [OPCJA]\n"
 	    "\n"
 	    "Bez opcji: pełny menedżer wszystkich wykrytych dysków.\n"
@@ -165,6 +181,7 @@ main(int argc, char **argv)
 	char **gtk_argv_p = gtk_argv;
 	int gtk_argc = 1;
 
+	pm_i18n_init();
 	for (i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--demo") == 0) {
 			demo = 1;
@@ -188,7 +205,7 @@ main(int argc, char **argv)
 			device_name = argv[++i];
 			devicemode = 1;
 		} else if (strcmp(argv[i], "--version") == 0) {
-			printf("Menedżer partycji OpenBSD 0.4\n");
+			printf("%s\n", pm_tr("Menedżer partycji OpenBSD 0.5.0"));
 			return 0;
 		} else if (strcmp(argv[i], "--help") == 0 ||
 		    strcmp(argv[i], "-h") == 0) {

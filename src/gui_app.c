@@ -3,7 +3,7 @@
  * gui_app.c - główne okno GTK3 menedżera partycji OpenBSD.
  *
  * Układ: lista dysków | mapa partycji + tabela + panel szczegółów.
- * Interfejs jest w języku polskim, w ciemnym, czytelnym motywie.
+ * Interfejs ma język angielski i polski oraz jasny i ciemny motyw.
  * Domyślnie (bez parametrów) GUI jest pełnym menedżerem: wykrywa dyski,
  * pozwala planować operacje i wykonuje je przez doas + pm-device-backend.
  * Tryb obrazu (--image) zapisuje atomowo do pliku obrazu. Jawny
@@ -14,6 +14,7 @@
 #include "pm_detect.h"
 #include "pm_gui_map.h"
 #include "pm_image.h"
+#include "pm_i18n.h"
 #include "pm_ops.h"
 #include "pm_priv.h"
 #include "pm_types.h"
@@ -34,6 +35,95 @@
 #include <time.h>
 #include <unistd.h>
 #include <util.h>
+
+/* Translate presentation text at its GTK/formatting boundary. Unmapped
+ * identifiers, paths and backend protocol strings pass through unchanged. */
+static int
+ui_snprintf(char *out, size_t size, const char *fmt, ...)
+{
+	va_list args;
+	int n;
+
+	va_start(args, fmt);
+	n = vsnprintf(out, size, pm_tr(fmt), args);
+	va_end(args);
+	return n;
+}
+
+static char *
+ui_strdup_printf(const char *fmt, ...)
+{
+	va_list args;
+	char *text;
+
+	va_start(args, fmt);
+	text = g_strdup_vprintf(pm_tr(fmt), args);
+	va_end(args);
+	return text;
+}
+
+static void
+ui_string_append_printf(GString *out, const char *fmt, ...)
+{
+	va_list args;
+
+	va_start(args, fmt);
+	g_string_append_vprintf(out, pm_tr(fmt), args);
+	va_end(args);
+}
+
+static char *
+ui_markup_printf_escaped(const char *fmt, ...)
+{
+	va_list args;
+	char *text;
+
+	va_start(args, fmt);
+	text = g_markup_vprintf_escaped(pm_tr(fmt), args);
+	va_end(args);
+	return text;
+}
+
+static GString *
+ui_string_append(GString *out, const char *text)
+{
+	const char *translated = pm_tr(text);
+
+	return g_string_append_len(out, translated, -1);
+}
+
+#define snprintf ui_snprintf
+#define g_strdup_printf ui_strdup_printf
+#define g_markup_printf_escaped ui_markup_printf_escaped
+#define g_string_append_printf ui_string_append_printf
+#define gtk_label_new(text) gtk_label_new(pm_tr(text))
+#define gtk_label_set_text(label, text) gtk_label_set_text(label, pm_tr(text))
+#define gtk_label_set_markup(label, text) gtk_label_set_markup(label, pm_tr(text))
+#define gtk_button_new_with_label(text) gtk_button_new_with_label(pm_tr(text))
+#define gtk_button_set_label(button, text) gtk_button_set_label(button, pm_tr(text))
+#define gtk_check_button_new_with_label(text) gtk_check_button_new_with_label(pm_tr(text))
+#define gtk_toggle_button_new_with_label(text) gtk_toggle_button_new_with_label(pm_tr(text))
+#define gtk_menu_item_new_with_label(text) gtk_menu_item_new_with_label(pm_tr(text))
+#define gtk_menu_item_set_label(item, text) gtk_menu_item_set_label(item, pm_tr(text))
+#define gtk_widget_set_tooltip_text(widget, text) gtk_widget_set_tooltip_text(widget, pm_tr(text))
+#define gtk_window_set_title(window, text) gtk_window_set_title(window, pm_tr(text))
+#define gtk_header_bar_set_title(bar, text) gtk_header_bar_set_title(bar, pm_tr(text))
+#define gtk_header_bar_set_subtitle(bar, text) gtk_header_bar_set_subtitle(bar, pm_tr(text))
+#define gtk_tree_view_column_set_title(column, text) gtk_tree_view_column_set_title(column, pm_tr(text))
+#define gtk_entry_set_placeholder_text(entry, text) gtk_entry_set_placeholder_text(entry, pm_tr(text))
+#define gtk_text_buffer_set_text(buffer, text, length) gtk_text_buffer_set_text(buffer, pm_tr(text), length)
+#define gtk_combo_box_text_append(combo, id, text) gtk_combo_box_text_append(combo, id, pm_tr(text))
+#define gtk_dialog_add_button(dialog, text, response) gtk_dialog_add_button(dialog, pm_tr(text), response)
+
+static void
+ui_combo_append_text(GtkComboBoxText *combo, const char *text)
+{
+	char *display = pm_tr_message(text);
+
+	gtk_combo_box_text_append_text(combo, display);
+	g_free(display);
+}
+#define gtk_combo_box_text_append_text ui_combo_append_text
 
 enum {
 	DCOL_NAME = 0,
@@ -93,9 +183,12 @@ struct PmApp {
 	gboolean detect_running;
 
 	GtkWidget *window;
+	gulong window_destroy_handler;
 	GtkWidget *header;
 	GtkWidget *refresh_btn;
 	GtkWidget *theme_btn;
+	GtkWidget *language_combo;
+	guint language_idle_id;
 	GtkWidget *banner;
 	GtkWidget *banner_label;
 	GtkWidget *disk_view;
@@ -183,6 +276,9 @@ struct PmApp {
 static char program_dir[PATH_MAX];
 
 static void selftest_foreign_form(int *failures);
+static void build_window(PmApp *app);
+static void app_connect_ui(PmApp *app);
+static void app_fill_disk_store(PmApp *app, const char *keep);
 
 void
 pm_app_set_program_path(const char *argv0)
@@ -339,12 +435,12 @@ set_title_text(GtkWidget *label, const char *prefix, const char *name)
 	if (label == NULL)
 		return;
 	markup = g_markup_printf_escaped(
-	    "<span weight='600' size='small'>%s</span>", prefix);
+	    "<span weight='600' size='small'>%s</span>", pm_tr(prefix));
 	if (name != NULL && name[0] != '\0') {
 		char *full = g_strdup_printf(
 		    "<span weight='600' size='small'>%s</span>"
 		    "<span size='small' alpha='65%%'> · %s</span>",
-		    prefix, name);
+		    pm_tr(prefix), name);
 		g_free(markup);
 		markup = full;
 	}
@@ -387,7 +483,7 @@ make_card(const char *title, GtkWidget *child, GtkWidget **title_out,
 	GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
 	GtkWidget *label = gtk_label_new(NULL);
 	char *markup = g_markup_printf_escaped(
-	    "<span weight='600' size='small'>%s</span>", title);
+	    "<span weight='600' size='small'>%s</span>", pm_tr(title));
 
 	add_class(box, "card");
 	gtk_label_set_markup(GTK_LABEL(label), markup);
@@ -420,7 +516,7 @@ add_column(GtkTreeView *view, const char *title, int model_col, int minwidth,
 	GtkCellRenderer *renderer;
 
 	col = gtk_tree_view_column_new();
-	gtk_tree_view_column_set_title(col, title);
+	gtk_tree_view_column_set_title(col, pm_tr(title));
 	gtk_tree_view_column_set_resizable(col, TRUE);
 	gtk_tree_view_column_set_min_width(col, minwidth);
 	gtk_tree_view_column_set_expand(col, expand);
@@ -678,7 +774,7 @@ theme_initial(void)
  * rozszerzać obietnic pledge(2).
  */
 static int
-app_can_save_theme(const PmApp *app)
+app_can_save_preference(const PmApp *app)
 {
 	return app->mode == PM_MODE_MANAGER || app->mode == PM_MODE_IMAGE ||
 	    app->mode == PM_MODE_DEVICE;
@@ -696,7 +792,7 @@ app_update_theme_button(PmApp *app)
 	if (app->theme_btn == NULL)
 		return;
 	snprintf(label, sizeof label, "Motyw: %s",
-	    pm_theme_name(pm_theme_current()));
+	    pm_tr(pm_theme_name(pm_theme_current())));
 	gtk_button_set_label(GTK_BUTTON(app->theme_btn), label);
 	gtk_widget_set_tooltip_text(app->theme_btn,
 	    pm_theme_current() == PM_THEME_LIGHT ?
@@ -721,17 +817,70 @@ on_theme_toggled(GtkToggleButton *btn, gpointer data)
 		return;
 	}
 	pm_theme_select(want);
-	saved = app_can_save_theme(app) ? theme_save_preference(want) : -1;
+	saved = app_can_save_preference(app) ? theme_save_preference(want) : -1;
 	if (app->map_widget != NULL)
 		gtk_widget_queue_draw(app->map_widget);
 	app_update_theme_button(app);
 	if (saved == 0)
 		app_set_status(app, "Motyw %s — ustawienie zapamiętane",
-		    pm_theme_name(want));
+		    pm_tr(pm_theme_name(want)));
 	else
 		app_set_status(app,
 		    "Motyw %s — ten tryb pracy nie zapisuje konfiguracji",
-		    pm_theme_name(want));
+		    pm_tr(pm_theme_name(want)));
+}
+
+static gboolean
+language_rebuild_idle(gpointer data)
+{
+	PmApp *app = data;
+	GtkWidget *old_window = app->window;
+	PmDisk *selected = app_current_disk(app);
+	char keep[PM_NAME_LEN] = "";
+
+	app->language_idle_id = 0;
+	if (selected != NULL)
+		snprintf(keep, sizeof keep, "%s", selected->name);
+	g_signal_handler_disconnect(old_window, app->window_destroy_handler);
+	gtk_widget_destroy(old_window);
+	build_window(app);
+	app_update_theme_button(app);
+	app_connect_ui(app);
+	app_fill_disk_store(app, keep);
+	app_update_banner(app);
+	app_set_status(app, app_can_save_preference(app) ?
+	    "Zmieniono język" :
+	    "Zmieniono język — ten tryb nie zapisuje preferencji");
+	gtk_widget_show_all(app->window);
+	return G_SOURCE_REMOVE;
+}
+
+static void
+on_language_changed(GtkComboBox *combo, gpointer data)
+{
+	PmApp *app = data;
+	const char *id = gtk_combo_box_get_active_id(combo);
+	PmLanguage want = id != NULL && strcmp(id, "pl") == 0 ?
+	    PM_LANG_PL : PM_LANG_EN;
+
+	if (want == pm_language() || app->language_idle_id != 0)
+		return;
+	if (app->plan.count != 0 || app->apply_running || app->detect_running) {
+		gtk_combo_box_set_active_id(combo,
+		    pm_language() == PM_LANG_PL ? "pl" : "en");
+		app_info(app, "Język",
+		    "Zakończ bieżącą operację lub wyczyść kolejkę przed zmianą języka.");
+		return;
+	}
+	if (app_can_save_preference(app) && pm_language_save(want) != 0) {
+		gtk_combo_box_set_active_id(combo,
+		    pm_language() == PM_LANG_PL ? "pl" : "en");
+		app_info(app, "Język",
+		    "Nie można zapisać ustawienia języka.");
+		return;
+	}
+	pm_language_set(want);
+	app->language_idle_id = g_idle_add(language_rebuild_idle, app);
 }
 
 static void
@@ -757,11 +906,11 @@ build_window(PmApp *app)
 	gtk_header_bar_set_title(GTK_HEADER_BAR(app->header),
 	    "Menedżer partycji OpenBSD");
 	gtk_header_bar_set_subtitle(GTK_HEADER_BAR(app->header),
-	    app->mode == PM_MODE_DEMO ? "Wersja 0.4 · tryb demonstracyjny" :
-	    app->mode == PM_MODE_IMAGE ? "Wersja 0.4 · obraz pliku · operacje" :
-	    app->mode == PM_MODE_DEVICE ? "Wersja 0.4 · urządzenie · doas" :
-	    app->mode == PM_MODE_READONLY ? "Wersja 0.4 · podgląd diagnostyczny" :
-	    "Wersja 0.4 · menedżer partycji · zapis przez doas");
+	    app->mode == PM_MODE_DEMO ? "Wersja 0.5.0 · tryb demonstracyjny" :
+	    app->mode == PM_MODE_IMAGE ? "Wersja 0.5.0 · obraz pliku · operacje" :
+	    app->mode == PM_MODE_DEVICE ? "Wersja 0.5.0 · urządzenie · doas" :
+	    app->mode == PM_MODE_READONLY ? "Wersja 0.5.0 · podgląd diagnostyczny" :
+	    "Wersja 0.5.0 · menedżer partycji · zapis przez doas");
 	gtk_header_bar_set_show_close_button(GTK_HEADER_BAR(app->header), TRUE);
 	gtk_window_set_titlebar(GTK_WINDOW(app->window), app->header);
 
@@ -798,6 +947,16 @@ build_window(PmApp *app)
 	g_signal_connect(app->theme_btn, "toggled",
 	    G_CALLBACK(on_theme_toggled), app);
 	gtk_header_bar_pack_start(GTK_HEADER_BAR(app->header), app->theme_btn);
+
+	app->language_combo = gtk_combo_box_text_new();
+	gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(app->language_combo), "en", "EN");
+	gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(app->language_combo), "pl", "PL");
+	gtk_combo_box_set_active_id(GTK_COMBO_BOX(app->language_combo),
+	    pm_language() == PM_LANG_PL ? "pl" : "en");
+	gtk_widget_set_tooltip_text(app->language_combo, "Język");
+	g_signal_connect(app->language_combo, "changed",
+	    G_CALLBACK(on_language_changed), app);
+	gtk_header_bar_pack_start(GTK_HEADER_BAR(app->header), app->language_combo);
 
 	root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
 	gtk_container_add(GTK_CONTAINER(app->window), root);
@@ -925,8 +1084,8 @@ build_window(PmApp *app)
 	gtk_box_pack_start(GTK_BOX(status_box), app->statusbar, TRUE, TRUE, 0);
 	gtk_box_pack_start(GTK_BOX(root), status_box, FALSE, FALSE, 0);
 
-	g_signal_connect(app->window, "destroy", G_CALLBACK(gtk_main_quit),
-	    NULL);
+	app->window_destroy_handler = g_signal_connect(app->window, "destroy",
+	    G_CALLBACK(gtk_main_quit), NULL);
 }
 
 /* ------------------------------------------------------------------ */
@@ -940,14 +1099,16 @@ app_set_status(PmApp *app, const char *fmt, ...)
 	char buf[PM_TEXT_LEN];
 
 	va_start(ap, fmt);
-	(void)vsnprintf(buf, sizeof buf, fmt, ap);
+	(void)vsnprintf(buf, sizeof buf, pm_tr(fmt), ap);
 	va_end(ap);
-	snprintf(app->status_text, sizeof app->status_text, "%s", buf);
+	char *display = pm_tr_message(buf);
+	snprintf(app->status_text, sizeof app->status_text, "%s", display);
 	if (app->statusbar != NULL) {
 		gtk_statusbar_pop(GTK_STATUSBAR(app->statusbar), app->status_ctx);
 		gtk_statusbar_push(GTK_STATUSBAR(app->statusbar), app->status_ctx,
-		    buf);
+		    display);
 	}
+	g_free(display);
 }
 
 static void
@@ -966,13 +1127,15 @@ app_fill_disk_store(PmApp *app, const char *keep)
 
 		format_value(d->size, d->size_known, size, sizeof size);
 		snprintf(scheme, sizeof scheme, "%s",
-		    d->size_known ? pm_scheme_name(d->scheme) : "?");
+		    d->size_known ? pm_tr(pm_scheme_name(d->scheme)) : "?");
 		snprintf(tip, sizeof tip, "%s · %s · %s%s%s", d->name,
 		    d->model[0] ? d->model : "model nieznany", size,
 		    d->has_disklabel ? " · disklabel" : "",
 		    d->note[0] ? "\n" : "");
 		if (d->note[0]) {
-			strlcat(tip, d->note, sizeof tip);
+			char *display_note = pm_tr_message(d->note);
+			strlcat(tip, display_note, sizeof tip);
+			g_free(display_note);
 		}
 		gtk_list_store_append(app->disk_store, &iter);
 		gtk_list_store_set(app->disk_store, &iter,
@@ -1025,12 +1188,12 @@ app_fill_part_store(PmApp *app, const PmDisk *disk)
 		if (p->has_label) {
 			if (flags[0] != '\0')
 				strlcat(flags, ", ", sizeof flags);
-			strlcat(flags, "zawiera disklabel", sizeof flags);
+			strlcat(flags, pm_tr("zawiera disklabel"), sizeof flags);
 		}
 		if (p->from_mount) {
 			if (flags[0] != '\0')
 				strlcat(flags, ", ", sizeof flags);
-			strlcat(flags, "z mountu", sizeof flags);
+			strlcat(flags, pm_tr("z mountu"), sizeof flags);
 		}
 		snprintf(tip, sizeof tip, "%s · %s · %s · rozmiar: %s%s%s",
 		    p->id, p->type[0] ? p->type : "—",
@@ -1068,7 +1231,7 @@ app_fill_part_store(PmApp *app, const PmDisk *disk)
 			format_value(c->size, c->size_known, csize,
 			    sizeof csize);
 			if (c->from_mount)
-				strlcat(cflags, "z mountu", sizeof cflags);
+				strlcat(cflags, pm_tr("z mountu"), sizeof cflags);
 			snprintf(tip, sizeof tip, "%s · %s · %s · rozmiar: %s%s%s",
 			    c->id, c->type[0] ? c->type : "—",
 			    pm_kind_name(c->kind), csize,
@@ -1115,7 +1278,7 @@ app_update_details_disk(PmApp *app, const PmDisk *d)
 	    : "Dysk fizyczny");
 	set_detail(app, DET_ID, d->name);
 	set_detail(app, DET_TYPE, type);
-	set_detail(app, DET_SCHEME, pm_scheme_name(d->scheme));
+	set_detail(app, DET_SCHEME, pm_tr(pm_scheme_name(d->scheme)));
 	set_detail(app, DET_START, "0");
 	set_detail(app, DET_END, size);
 	set_detail(app, DET_SIZE, size);
@@ -1178,7 +1341,7 @@ legend_add(PmApp *app, const char *seen[], int *nseen, const char *cat)
 		return;
 	seen[(*nseen)++] = cat;
 	pm_category_color(cat, &r, &g, &b);
-	esc = g_markup_escape_text(cat, -1);
+	esc = g_markup_escape_text(pm_tr(cat), -1);
 	markup = g_strdup_printf(
 	    "<span foreground='#%02x%02x%02x'>■</span>"
 	    " <span size='small'>%s</span>",
@@ -1360,6 +1523,7 @@ app_update_banner(PmApp *app)
 	GtkStyleContext *ctx;
 	const char *cls = "info";
 	char *escaped_note = NULL, *escaped_err = NULL, *markup;
+	char *display_note = pm_tr_message(app->disks.note);
 	int denied = 0;
 	int any_writable = 0;
 	size_t i;
@@ -1385,8 +1549,8 @@ app_update_banner(PmApp *app)
 		    "w kolejce, a następnie użyj „Zastosuj zmiany”. Zapis "
 		    "wykonuje pm-device-backend po autoryzacji doas w oknie "
 		    "OPENParted; hasło jest przekazywane przez PTY.%s%s",
-		    dev, app->disks.note[0] ? "\n" : "",
-		    app->disks.note);
+		    dev, display_note[0] ? "\n" : "",
+		    display_note);
 		g_free(dev);
 	} else if (app->mode == PM_MODE_IMAGE) {
 		char *path = g_markup_escape_text(app->image_path, -1);
@@ -1405,10 +1569,10 @@ app_update_banner(PmApp *app)
 		    "<b>Tryb demonstracyjny</b>  Dane są przykładowe i nie "
 		    "pochodzą z tego komputera. Program nie odczytuje ani nie "
 		    "modyfikuje dysków.%s%s",
-		    app->disks.note[0] ? "\n" : "",
-		    app->disks.note);
+		    display_note[0] ? "\n" : "",
+		    display_note);
 	} else if (app->mode == PM_MODE_READONLY) {
-		escaped_note = g_markup_escape_text(app->disks.note, -1);
+		escaped_note = g_markup_escape_text(display_note, -1);
 		cls = "warn";
 		markup = g_markup_printf_escaped(
 		    "<b>Podgląd diagnostyczny</b>  Operacje są wyłączone. "
@@ -1417,7 +1581,7 @@ app_update_banner(PmApp *app)
 		    escaped_note[0] ? "\n" : "", escaped_note);
 		g_free(escaped_note);
 	} else {
-		escaped_note = g_markup_escape_text(app->disks.note, -1);
+		escaped_note = g_markup_escape_text(display_note, -1);
 		if (denied && !any_writable)
 			cls = "warn";
 		markup = g_markup_printf_escaped(
@@ -1427,19 +1591,21 @@ app_update_banner(PmApp *app)
 		    "Zapis na fizycznym dysku wykonuje uprzywilejowany backend "
 		    "po autoryzacji doas.</span>%s%s",
 		    denied && !any_writable ?
-		    "Żaden dysk nie ma kompletnego odczytu — operacje "
-		    "pozostają zablokowane."
+		    pm_tr("Żaden dysk nie ma kompletnego odczytu — operacje "
+		    "pozostają zablokowane.")
 		    : denied ?
-		    "Niektóre dyski mają niepełny odczyt — dla nich "
-		    "operacje są zablokowane, pozostałe działają."
-		    : "Wszystkie operacje są dostępne po zatwierdzeniu "
-		    "kolejki.",
+		    pm_tr("Niektóre dyski mają niepełny odczyt — dla nich "
+		    "operacje są zablokowane, pozostałe działają.")
+		    : pm_tr("Wszystkie operacje są dostępne po zatwierdzeniu "
+		    "kolejki."),
 		    escaped_note[0] ? "\n" : "", escaped_note);
 		g_free(escaped_note);
 	}
 	if (app->last_error[0] != '\0') {
 		cls = "error";
-		escaped_err = g_markup_escape_text(app->last_error, -1);
+		char *display_err = pm_tr_message(app->last_error);
+		escaped_err = g_markup_escape_text(display_err, -1);
+		g_free(display_err);
 		{
 			char *with_err = g_strdup_printf(
 			    "<b>Błąd wykrywania</b>  %s\n<span size='small'>%s</span>",
@@ -1453,6 +1619,7 @@ app_update_banner(PmApp *app)
 	gtk_style_context_add_class(ctx, cls);
 	gtk_label_set_markup(GTK_LABEL(app->banner_label), markup);
 	g_free(markup);
+	g_free(display_note);
 }
 
 struct DetectJob {
@@ -1692,7 +1859,7 @@ on_map_select(const char *id, gpointer user_data)
 					    app->selected_free.size_lba - 1),
 					    app->selected_free_parent[0] ? ", wewnątrz " : "",
 					    app->selected_free_parent);
-					app_set_status(app, "%s", msg);
+					app_set_status(app, "%s", pm_tr(msg));
 				}
 			}
 			app_update_ops_sensitivity(app);
@@ -2052,6 +2219,37 @@ selftest_run(gpointer user_data)
 
 	selftest_wait_detect(app);
 	selftest_flush();
+	ST_CHECK(strcmp(gtk_window_get_title(GTK_WINDOW(app->window)),
+	    pm_language() == PM_LANG_EN ? "OpenBSD Partition Manager" :
+	    "Menedżer partycji OpenBSD") == 0, "I18N window title");
+	ST_CHECK(strcmp(gtk_button_get_label(GTK_BUTTON(app->refresh_btn)),
+	    pm_language() == PM_LANG_EN ? "Refresh" : "Odśwież") == 0,
+	    "I18N refresh button");
+	ST_CHECK(strcmp(gtk_menu_item_get_label(GTK_MENU_ITEM(app->menu_queue)),
+	    pm_language() == PM_LANG_EN ? "Queue of operations…" :
+	    "Kolejka operacji…") == 0, "I18N operations menu");
+	ST_CHECK(strcmp(gtk_combo_box_get_active_id(GTK_COMBO_BOX(
+	    app->language_combo)), pm_language() == PM_LANG_EN ? "en" : "pl") == 0,
+	    "I18N language selection");
+	if (app->mode == PM_MODE_DEMO)
+		ST_CHECK(strstr(gtk_label_get_text(GTK_LABEL(app->banner_label)),
+		    pm_language() == PM_LANG_EN ?
+		    "Demo mode - sample data" : "Tryb demonstracyjny — dane przykładowe") != NULL,
+		    "I18N demo message");
+	if (getenv("PM_SELFTEST_LANG_SWITCH") != NULL) {
+		PmLanguage original = pm_language();
+		gtk_combo_box_set_active_id(GTK_COMBO_BOX(app->language_combo),
+		    original == PM_LANG_EN ? "pl" : "en");
+		selftest_flush();
+		ST_CHECK(pm_language() != original &&
+		    strcmp(gtk_window_get_title(GTK_WINDOW(app->window)),
+		    original == PM_LANG_EN ? "Menedżer partycji OpenBSD" :
+		    "OpenBSD Partition Manager") == 0, "I18N live switch");
+		gtk_combo_box_set_active_id(GTK_COMBO_BOX(app->language_combo),
+		    original == PM_LANG_EN ? "en" : "pl");
+		selftest_flush();
+		ST_CHECK(pm_language() == original, "I18N switch back");
+	}
 	printf("SELFTEST tryb=%s\n",
 	    app->mode == PM_MODE_DEMO ? "demo" :
 	    app->mode == PM_MODE_IMAGE ? "image" :
@@ -2282,7 +2480,8 @@ selftest_run(gpointer user_data)
 		selftest_flush();
 		ST_CHECK((int)app->disks.count == before,
 		    "przycisk Odśwież zachowuje liczbę dysków");
-		ST_CHECK(strstr(app->status_text, "Odświeżono") != NULL,
+		ST_CHECK(strstr(app->status_text, pm_language() == PM_LANG_EN ?
+		    "Refreshed" : "Odświeżono") != NULL,
 		    "pasek stanu potwierdza odświeżenie");
 		printf("SELFTEST   status=\"%s\"\n", app->status_text);
 	}
@@ -3212,10 +3411,12 @@ app_error(PmApp *app, const char *title, const char *msg)
 	dialog = gtk_message_dialog_new(
 	    GTK_WINDOW(app->window), GTK_DIALOG_MODAL |
 	    GTK_DIALOG_DESTROY_WITH_PARENT, GTK_MESSAGE_ERROR,
-	    GTK_BUTTONS_OK, "%s", title);
+	    GTK_BUTTONS_OK, "%s", pm_tr(title));
 
+	char *display = pm_tr_message(msg);
 	gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dialog),
-	    "%s", msg);
+	    "%s", display);
+	g_free(display);
 	gtk_dialog_run(GTK_DIALOG(dialog));
 	gtk_widget_destroy(dialog);
 }
@@ -3233,9 +3434,11 @@ app_info(PmApp *app, const char *title, const char *msg)
 	dialog = gtk_message_dialog_new(
 	    GTK_WINDOW(app->window), GTK_DIALOG_MODAL |
 	    GTK_DIALOG_DESTROY_WITH_PARENT, GTK_MESSAGE_INFO,
-	    GTK_BUTTONS_OK, "%s", title);
+	    GTK_BUTTONS_OK, "%s", pm_tr(title));
+	char *display = pm_tr_message(msg);
 	gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dialog),
-	    "%s", msg);
+	    "%s", display);
+	g_free(display);
 	gtk_dialog_run(GTK_DIALOG(dialog));
 	gtk_widget_destroy(dialog);
 }
@@ -3275,29 +3478,29 @@ resize_dry_run(PmApp *app)
 		    (unsigned long long)pm_partition_size_lba(p), (unsigned long long)op->size_lba);
 		if (ext && (shrink || op->grow_fs)) {
 			if (!shrink && app->mode != PM_MODE_IMAGE)
-				g_string_append(text, "Najpierw zapis większych granic i weryfikacja jądra.\n");
+				ui_string_append(text, "Najpierw zapis większych granic i weryfikacja jądra.\n");
 			g_string_append_printf(text,
 			    "/usr/local/sbin/e2fsck -fn %s\n/usr/local/sbin/resize2fs %s %llu\n"
 			    "/usr/local/sbin/e2fsck -fn %s\nOdczyt superbloku: dokładny rozmiar i granice FS.\n",
 			    path, path, (unsigned long long)(op->size_lba * ss / 4096), path);
-			if (shrink) g_string_append(text, "Dopiero potem zmniejszenie granic partycji.\n");
+			if (shrink) ui_string_append(text, "Dopiero potem zmniejszenie granic partycji.\n");
 		} else if (strcasecmp(p->fs, "NTFS") == 0 && p->fs_confirmed && (shrink || op->grow_fs)) {
 			if (!shrink && app->mode != PM_MODE_IMAGE)
-				g_string_append(text, "Najpierw zapis większych granic i weryfikacja jądra.\n");
+				ui_string_append(text, "Najpierw zapis większych granic i weryfikacja jądra.\n");
 			g_string_append_printf(text,
 			    "/usr/local/sbin/ntfsresize -f -P -n -s %llu %s\n"
 			    "/usr/local/sbin/ntfsresize -f -P -s %llu %s\n"
 			    "Odczyt sektora rozruchowego NTFS: weryfikacja rozmiaru FS.\n",
 			    (unsigned long long)(op->size_lba * ss), path,
 			    (unsigned long long)(op->size_lba * ss), path);
-			if (shrink) g_string_append(text, "Dopiero potem zmniejszenie granic partycji.\n");
+			if (shrink) ui_string_append(text, "Dopiero potem zmniejszenie granic partycji.\n");
 		} else if (pm_fs_is_fat(p->fs) && (shrink || op->grow_fs)) {
 			if (!shrink && app->mode != PM_MODE_IMAGE)
-				g_string_append(text, "Najpierw zapis większych granic i weryfikacja jądra.\n");
+				ui_string_append(text, "Najpierw zapis większych granic i weryfikacja jądra.\n");
 			g_string_append_printf(text,
 			    "Weryfikacja tablicy alokacji klastrów FAT i aktualizacja BPB/FSInfo (%s → %llu B).\n",
 			    path, (unsigned long long)(op->size_lba * ss));
-			if (shrink) g_string_append(text, "Dopiero potem zmniejszenie granic partycji.\n");
+			if (shrink) ui_string_append(text, "Dopiero potem zmniejszenie granic partycji.\n");
 		} else if (op->grow_fs &&
 		    (strcasecmp(p->fs, "ufs1") == 0 || strcasecmp(p->fs, "ufs2") == 0 ||
 		    strcasecmp(p->fs, "ffsv1") == 0 || strcasecmp(p->fs, "ffsv2") == 0)) {
@@ -3314,10 +3517,10 @@ resize_dry_run(PmApp *app)
 		} else if (op->grow_fs)
 			g_string_append_printf(text, "Granice → /sbin/fsck_ffs -fn %s → /sbin/growfs -y %s → /sbin/fsck_ffs -fn %s; odczyt rozmiaru FFS.\n", path, path, path);
 		else if (shrink)
-			g_string_append(text, "Pełny odczyt i potwierdzenie pustego obszaru → zmniejszenie granic.\n");
+			ui_string_append(text, "Pełny odczyt i potwierdzenie pustego obszaru → zmniejszenie granic.\n");
 		else
-			g_string_append(text, "Powiększenie samych granic; FS zachowuje dotychczasowy rozmiar.\n");
-		g_string_append(text, app->mode == PM_MODE_IMAGE ?
+			ui_string_append(text, "Powiększenie samych granic; FS zachowuje dotychczasowy rozmiar.\n");
+		ui_string_append(text, app->mode == PM_MODE_IMAGE ?
 		    "Zapis tablicy/disklabel w kopii obrazu → ponowny odczyt → atomowa podmiana.\n" :
 		    "Zapis tablicy/disklabel bezpośrednio przez backend doas → ponowny odczyt i weryfikacja.\n");
 	}
@@ -3335,12 +3538,12 @@ app_confirm(PmApp *app, gboolean preview, const char *title, const char *msg)
 	dialog = gtk_message_dialog_new(
 	    GTK_WINDOW(app->window), GTK_DIALOG_MODAL |
 	    GTK_DIALOG_DESTROY_WITH_PARENT, GTK_MESSAGE_QUESTION,
-	    GTK_BUTTONS_YES_NO, "%s", title);
+	    GTK_BUTTONS_YES_NO, "%s", pm_tr(title));
 	gint response;
 
 	{
 		char *dry = preview ? resize_dry_run(app) : g_strdup("");
-		gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dialog), "%s%s", msg, dry);
+		gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dialog), "%s%s", pm_tr(msg), dry);
 		g_free(dry);
 	}
 	response = gtk_dialog_run(GTK_DIALOG(dialog));
@@ -4142,15 +4345,15 @@ on_create_clicked(GtkWidget *w, gpointer data)
 			GtkWidget *md = gtk_message_dialog_new(GTK_WINDOW(app->window),
 			    GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
 			    GTK_MESSAGE_INFO, GTK_BUTTONS_NONE,
-			    "Wszystkie 4 sloty podstawowe MBR są zajęte");
+			    "%s", pm_tr("Wszystkie 4 sloty podstawowe MBR są zajęte"));
 			gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(md),
-			    "Na tym dysku nie ma jeszcze partycji rozszerzonej (Extended), "
+			    "%s", pm_tr("Na tym dysku nie ma jeszcze partycji rozszerzonej (Extended), "
 			    "więc nie można bezpośrednio utworzyć piątej partycji MBR.\n\n"
 			    "Możesz uruchomić świadomą reorganizację MBR, aby bezpiecznie "
 			    "skonwertować jedną z partycji podstawowych w logiczną (z kopią "
 			    "i weryfikacją danych) oraz utworzyć kontener Extended obejmujący "
-			    "wolne miejsce.");
-			gtk_dialog_add_button(GTK_DIALOG(md), "Anuluj", GTK_RESPONSE_CANCEL);
+			    "wolne miejsce."));
+			gtk_dialog_add_button(GTK_DIALOG(md), pm_tr("Anuluj"), GTK_RESPONSE_CANCEL);
 			gtk_dialog_add_button(GTK_DIALOG(md), "Reorganizuj MBR…", GTK_RESPONSE_ACCEPT);
 			response = gtk_dialog_run(GTK_DIALOG(md));
 			gtk_widget_destroy(md);
@@ -4185,10 +4388,10 @@ on_create_clicked(GtkWidget *w, gpointer data)
 	ctx.image_backend = disk->image_backed ||
 	    app->mode == PM_MODE_IMAGE;
 
-	ctx.dialog = dialog = gtk_dialog_new_with_buttons("Nowa partycja",
+	ctx.dialog = dialog = gtk_dialog_new_with_buttons(pm_tr("Nowa partycja"),
 	    GTK_WINDOW(app->window), GTK_DIALOG_MODAL |
 	    GTK_DIALOG_DESTROY_WITH_PARENT,
-	    "Anuluj", GTK_RESPONSE_CANCEL, "Dodaj do kolejki",
+	    pm_tr("Anuluj"), GTK_RESPONSE_CANCEL, "Dodaj do kolejki",
 	    GTK_RESPONSE_OK, NULL);
 	grid = gtk_grid_new();
 	gtk_grid_set_row_spacing(GTK_GRID(grid), 8);
@@ -4679,10 +4882,10 @@ resize_bdir_browse(GtkButton *btn, gpointer data)
 	const char *cur;
 
 	(void)btn;
-	fc = gtk_file_chooser_dialog_new("Wybierz katalog kopii dump (SHRINK FFS)",
+	fc = gtk_file_chooser_dialog_new(pm_tr("Wybierz katalog kopii dump (SHRINK FFS)"),
 	    GTK_WINDOW(ctx->dialog), GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER,
-	    "Anuluj", GTK_RESPONSE_CANCEL,
-	    "Wybierz", GTK_RESPONSE_ACCEPT, NULL);
+	    pm_tr("Anuluj"), GTK_RESPONSE_CANCEL,
+	    pm_tr("Wybierz"), GTK_RESPONSE_ACCEPT, NULL);
 	cur = gtk_entry_get_text(GTK_ENTRY(ctx->bdir_entry));
 	if (cur != NULL && cur[0] == '/')
 		gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(fc), cur);
@@ -4971,9 +5174,9 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 	    "Wolne przed partycją: %s",
 	    part->id, now, min, max, align_info,
 	    (unsigned long long)start, free_before);
-	dialog = gtk_dialog_new_with_buttons("Zmień rozmiar partycji", GTK_WINDOW(app->window),
+	dialog = gtk_dialog_new_with_buttons(pm_tr("Zmień rozmiar partycji"), GTK_WINDOW(app->window),
 	    GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
-	    "Anuluj", GTK_RESPONSE_CANCEL, "Dodaj do kolejki", GTK_RESPONSE_OK, NULL);
+	    pm_tr("Anuluj"), GTK_RESPONSE_CANCEL, pm_tr("Dodaj do kolejki"), GTK_RESPONSE_OK, NULL);
 	grid = gtk_grid_new();
 	gtk_grid_set_row_spacing(GTK_GRID(grid), 8);
 	gtk_grid_set_column_spacing(GTK_GRID(grid), 10);
@@ -5187,11 +5390,11 @@ on_move_clicked(GtkWidget *w, gpointer data)
 		    "w który można przenieść tę partycję.");
 		return;
 	}
-	dialog = gtk_dialog_new_with_buttons("Przenieś partycję wraz z danymi",
+	dialog = gtk_dialog_new_with_buttons(pm_tr("Przenieś partycję wraz z danymi"),
 	    GTK_WINDOW(app->window),
 	    GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
-	    "Anuluj", GTK_RESPONSE_CANCEL,
-	    "Dodaj do kolejki", GTK_RESPONSE_OK, NULL);
+	    pm_tr("Anuluj"), GTK_RESPONSE_CANCEL,
+	    pm_tr("Dodaj do kolejki"), GTK_RESPONSE_OK, NULL);
 	box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
 	gtk_container_set_border_width(GTK_CONTAINER(box), 12);
 	hdr = gtk_label_new(NULL);
@@ -5294,11 +5497,11 @@ on_reorg_clicked(GtkWidget *w, gpointer data)
 		    "4 partycji podstawowych MBR bez Extended oraz wolne miejsce).");
 		return;
 	}
-	dialog = gtk_dialog_new_with_buttons("Reorganizacja pełnej tablicy MBR",
+	dialog = gtk_dialog_new_with_buttons(pm_tr("Reorganizacja pełnej tablicy MBR"),
 	    GTK_WINDOW(app->window),
 	    GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
-	    "Anuluj", GTK_RESPONSE_CANCEL,
-	    "Dodaj plan do kolejki", GTK_RESPONSE_OK, NULL);
+	    pm_tr("Anuluj"), GTK_RESPONSE_CANCEL,
+	    pm_tr("Dodaj plan do kolejki"), GTK_RESPONSE_OK, NULL);
 	ctx.ok_btn = gtk_dialog_get_widget_for_response(GTK_DIALOG(dialog),
 	    GTK_RESPONSE_OK);
 	box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
@@ -5398,10 +5601,10 @@ on_format_clicked(GtkWidget *w, gpointer data)
 		return;
 	}
 	image = disk->image_backed || app->mode == PM_MODE_IMAGE;
-	dialog = gtk_dialog_new_with_buttons("Formatowanie partycji",
+	dialog = gtk_dialog_new_with_buttons(pm_tr("Formatowanie partycji"),
 	    GTK_WINDOW(app->window), GTK_DIALOG_MODAL |
 	    GTK_DIALOG_DESTROY_WITH_PARENT,
-	    "Anuluj", GTK_RESPONSE_CANCEL, "Dodaj do kolejki",
+	    pm_tr("Anuluj"), GTK_RESPONSE_CANCEL, "Dodaj do kolejki",
 	    GTK_RESPONSE_OK, NULL);
 	grid = gtk_grid_new();
 	gtk_grid_set_row_spacing(GTK_GRID(grid), 8);
@@ -5457,7 +5660,7 @@ on_format_clicked(GtkWidget *w, gpointer data)
 		if (!tool || (pm_format_type(fs[i].id) &&
 		    !pm_format_geometry(fs[i].id, part->size, part->sector_size))) {
 			if (unavailable->len > 0)
-				g_string_append(unavailable, ", ");
+				ui_string_append(unavailable, ", ");
 			g_string_append_printf(unavailable, "%s (%s)", fs[i].label,
 			    !tool ? "brak narzędzia" : !strcmp(fs[i].id, "xfs") ?
 			    "minimum 300 MiB" : pm_fs_foreign_ufs(fs[i].id) ?
@@ -5495,7 +5698,7 @@ on_format_clicked(GtkWidget *w, gpointer data)
 	gtk_label_set_xalign(GTK_LABEL(note), 0.0f);
 	gtk_widget_set_sensitive(note, FALSE);
 	if (unavailable->len == 0)
-		g_string_append(unavailable,
+		ui_string_append(unavailable,
 		    gtk_combo_box_get_active(GTK_COMBO_BOX(combo)) < 0 ?
 		    format_reason(type, disk->scheme) :
 		    "Dostępne formaty odpowiadają typowi partycji.");
@@ -5587,15 +5790,15 @@ on_growfs_clicked(GtkWidget *w, gpointer data)
 			md = gtk_message_dialog_new(GTK_WINDOW(app->window),
 			    GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
 			    GTK_MESSAGE_QUESTION, GTK_BUTTONS_NONE,
-			    "Powiększ partycję i system plików FFS (%s)", part->id);
+			    pm_tr("Powiększ partycję i system plików FFS (%s)"), part->id);
 			gtk_message_dialog_format_secondary_text(
 			    GTK_MESSAGE_DIALOG(md),
-			    "Za partycją %s dostępne jest %s wolnego miejsca.\n\n"
+			    pm_tr("Za partycją %s dostępne jest %s wolnego miejsca.\n\n"
 			    "Samo growfs(8) powiększa FFS tylko do obecnych granic "
 			    "partycji w disklabel. Wybierz „Powiększ partycję + FFS…”, "
 			    "aby w jednym planie zaktualizować disklabel i powiększyć FFS, "
 			    "albo „Tylko growfs”, jeśli granice partycji zostały już "
-			    "wcześniej powiększone.", part->id, free_h);
+			    "wcześniej powiększone."), part->id, free_h);
 			gtk_dialog_add_button(GTK_DIALOG(md), "Anuluj",
 			    GTK_RESPONSE_CANCEL);
 			gtk_dialog_add_button(GTK_DIALOG(md), "Tylko growfs",
@@ -5792,9 +5995,9 @@ on_queue_clicked(GtkWidget *w, gpointer data)
 		gtk_window_present(GTK_WINDOW(app->queue_window));
 		return;
 	}
-	app->queue_window = gtk_dialog_new_with_buttons("Kolejka operacji",
+	app->queue_window = gtk_dialog_new_with_buttons(pm_tr("Kolejka operacji"),
 	    GTK_WINDOW(app->window), GTK_DIALOG_DESTROY_WITH_PARENT,
-	    "Zamknij", GTK_RESPONSE_CLOSE, NULL);
+	    pm_tr("Zamknij"), GTK_RESPONSE_CLOSE, NULL);
 	gtk_window_set_default_size(GTK_WINDOW(app->queue_window), 760, 480);
 	{
 		GtkWidget *content = gtk_dialog_get_content_area(
@@ -5962,10 +6165,10 @@ app_prompt_password(PmApp *app, const char *reason, char *out,
 		return -1;
 	out[0] = '\0';
 	dialog = gtk_dialog_new_with_buttons(
-	    "Autoryzacja administratora", GTK_WINDOW(app->window),
+	    pm_tr("Autoryzacja administratora"), GTK_WINDOW(app->window),
 	    GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
-	    "_Anuluj", GTK_RESPONSE_CANCEL,
-	    "_Autoryzuj", GTK_RESPONSE_OK, NULL);
+	    pm_tr("_Anuluj"), GTK_RESPONSE_CANCEL,
+	    pm_tr("_Autoryzuj"), GTK_RESPONSE_OK, NULL);
 	gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_OK);
 	content = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
 	grid = gtk_grid_new();
@@ -7029,11 +7232,11 @@ app_apply_plan_sync(PmApp *app, int confirm, int show_info)
 		GtkWidget *info = gtk_message_dialog_new(
 		    GTK_WINDOW(app->window), GTK_DIALOG_MODAL |
 		    GTK_DIALOG_DESTROY_WITH_PARENT, GTK_MESSAGE_INFO,
-		    GTK_BUTTONS_OK, "Operacje zastosowane");
+		    GTK_BUTTONS_OK, "%s", pm_tr("Operacje zastosowane"));
 		gtk_message_dialog_format_secondary_text(
 		    GTK_MESSAGE_DIALOG(info),
-		    "Tablica partycji i systemy plików zostały zapisane "
-		    "i ponownie odczytane. Kolejka jest pusta.");
+		    "%s", pm_tr("Tablica partycji i systemy plików zostały zapisane "
+		    "i ponownie odczytane. Kolejka jest pusta."));
 		gtk_dialog_run(GTK_DIALOG(info));
 		gtk_widget_destroy(info);
 	}
@@ -7093,12 +7296,12 @@ image_apply_done(gpointer data)
 			    GTK_WINDOW(app->window), GTK_DIALOG_MODAL |
 			    GTK_DIALOG_DESTROY_WITH_PARENT,
 			    GTK_MESSAGE_INFO, GTK_BUTTONS_OK,
-			    "Operacje zastosowane");
+			    "%s", pm_tr("Operacje zastosowane"));
 			gtk_message_dialog_format_secondary_text(
 			    GTK_MESSAGE_DIALOG(info),
-			    "Tablica partycji i systemy plików zostały "
+			    "%s", pm_tr("Tablica partycji i systemy plików zostały "
 			    "zapisane i ponownie odczytane. Kolejka jest "
-			    "pusta.");
+			    "pusta."));
 			gtk_dialog_run(GTK_DIALOG(info));
 			gtk_widget_destroy(info);
 		}
@@ -7214,15 +7417,15 @@ queue_append_parts(GString *text, const PmDisk *disk)
 	size_t i, j;
 
 	if (disk == NULL) {
-		g_string_append(text, "  (brak modelu)\n");
+		ui_string_append(text, "  (brak modelu)\n");
 		return;
 	}
 	g_string_append_printf(text, "  %s · %s · %s · %s\n",
-	    disk->name, pm_scheme_name(disk->scheme),
+	    disk->name, pm_tr(pm_scheme_name(disk->scheme)),
 	    disk->size_known ? "rozmiar znany" : "rozmiar nieznany",
 	    disk->write_allowed ? "odczyt kompletny" : "odczyt NIEKOMPLETNY");
 	if (disk->part_count == 0) {
-		g_string_append(text, "  (brak partycji)\n");
+		ui_string_append(text, "  (brak partycji)\n");
 		return;
 	}
 	for (i = 0; i < disk->part_count; i++) {
@@ -7265,20 +7468,20 @@ app_update_queue_window(PmApp *app)
 	text = g_string_new(NULL);
 	g_string_append_printf(text, "PLAN ZMIAN — kolejka operacji (%zu)\n\n",
 	    app->plan.count);
-	g_string_append(text, "STAN PRZED (odczyt z dysku):\n");
+	ui_string_append(text, "STAN PRZED (odczyt z dysku):\n");
 	queue_append_parts(text, base);
-	g_string_append(text, "\nOPERACJE DO WYKONANIA:\n");
+	ui_string_append(text, "\nOPERACJE DO WYKONANIA:\n");
 	if (app->plan.count == 0)
-		g_string_append(text, "  (kolejka jest pusta)\n");
+		ui_string_append(text, "  (kolejka jest pusta)\n");
 	for (i = 0; i < app->plan.count; i++) {
 		char desc[512];
 
-		pm_op_describe(&app->plan.ops[i], desc, sizeof desc);
+		pm_op_describe_translated(&app->plan.ops[i], desc, sizeof desc, pm_tr);
 		g_string_append_printf(text, "  %zu. %s\n", i + 1, desc);
 	}
 	{
 		char *dry = resize_dry_run(app);
-		g_string_append(text, dry);
+		ui_string_append(text, dry);
 		g_free(dry);
 	}
 	valid = app->plan.count > 0 &&
@@ -7287,19 +7490,19 @@ app_update_queue_window(PmApp *app)
 	    valid ? "OK — geometria poprawna; kontrole danych przed zapisem" :
 	    (app->plan.count == 0 ? "brak operacji" : err));
 	if (valid && base != NULL) {
-		g_string_append(text, "\nSTAN PO (symulacja):\n");
+		ui_string_append(text, "\nSTAN PO (symulacja):\n");
 		if (app->view_valid)
 			queue_append_parts(text, &app->view);
 		else
-			g_string_append(text,
+			ui_string_append(text,
 			    "  nie można zbudować podglądu planu\n");
-		g_string_append(text, "\nBackend: ");
+		ui_string_append(text, "\nBackend: ");
 		if (app->mode == PM_MODE_IMAGE)
-			g_string_append(text,
+			ui_string_append(text,
 			    "obraz pliku — kopia robocza, zapis tablicy, "
 			    "formatowanie, weryfikacja i atomowa podmiana.\n");
 		else
-			g_string_append(text,
+			ui_string_append(text,
 			    "doas + pm-device-backend — autoryzacja w oknie OPENParted "
 			    "pełna walidacja, zapis tablicy, newfs/newfs_msdos/"
 			    "growfs, ponowny odczyt. Wynik częściowy jest "
@@ -7514,6 +7717,23 @@ app_update_ops_sensitivity(PmApp *app)
 /* API                                                                */
 /* ------------------------------------------------------------------ */
 
+static void
+app_connect_ui(PmApp *app)
+{
+	g_signal_connect(app->refresh_btn, "clicked",
+	    G_CALLBACK(on_refresh_clicked), app);
+	g_signal_connect(gtk_tree_view_get_selection(
+	    GTK_TREE_VIEW(app->disk_view)), "changed",
+	    G_CALLBACK(on_disk_selection_changed), app);
+	g_signal_connect(gtk_tree_view_get_selection(
+	    GTK_TREE_VIEW(app->part_view)), "changed",
+	    G_CALLBACK(on_part_selection_changed), app);
+	g_signal_connect(app->part_view, "button-press-event",
+	    G_CALLBACK(on_part_button_press), app);
+	pm_map_set_select_cb(app->map, on_map_select, app);
+	app_update_ops_sensitivity(app);
+}
+
 PmApp *
 pm_app_new(PmMode mode, const char *image_path)
 {
@@ -7538,18 +7758,7 @@ pm_app_new(PmMode mode, const char *image_path)
 
 	build_window(app);
 	app_update_theme_button(app);
-	g_signal_connect(app->refresh_btn, "clicked",
-	    G_CALLBACK(on_refresh_clicked), app);
-	g_signal_connect(gtk_tree_view_get_selection(
-	    GTK_TREE_VIEW(app->disk_view)), "changed",
-	    G_CALLBACK(on_disk_selection_changed), app);
-	g_signal_connect(gtk_tree_view_get_selection(
-	    GTK_TREE_VIEW(app->part_view)), "changed",
-	    G_CALLBACK(on_part_selection_changed), app);
-	g_signal_connect(app->part_view, "button-press-event",
-	    G_CALLBACK(on_part_button_press), app);
-	pm_map_set_select_cb(app->map, on_map_select, app);
-	app_update_ops_sensitivity(app);
+	app_connect_ui(app);
 	return app;
 }
 
@@ -7581,6 +7790,8 @@ pm_app_free(PmApp *app)
 {
 	if (app == NULL)
 		return;
+	if (app->language_idle_id != 0)
+		g_source_remove(app->language_idle_id);
 	if (app->detect_thread != NULL) {
 		g_thread_join(app->detect_thread);
 		app->detect_thread = NULL;

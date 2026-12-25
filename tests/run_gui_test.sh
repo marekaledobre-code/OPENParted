@@ -5,6 +5,8 @@
 # zrzut ekranu (analiza pikseli) oraz brak zapisów do urządzeń dyskowych
 # (ktrace/kdump). Xvfb jest tylko warunkiem dostępu do ekranu.
 set -u
+PM_LANG="${PM_LANG:-pl}"
+export PM_LANG
 cd "$(dirname "$0")/.." || exit 1
 
 OUT=tests/out
@@ -73,7 +75,7 @@ else
 	bad "--help"
 fi
 "$APP" --version >"$OUT/version.log" 2>&1
-if grep -q "0.4" "$OUT/version.log"; then
+if grep -q "0.5.0" "$OUT/version.log"; then
 	ok "--version działa"
 else
 	bad "--version"

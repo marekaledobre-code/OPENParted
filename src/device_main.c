@@ -21,7 +21,7 @@ static void
 usage(FILE *out)
 {
 	fprintf(out,
-	    "pm-device-backend 0.4\n"
+	    "pm-device-backend 0.5.0\n"
 	    "Użycie:\n"
 	    "  pm-device-backend --apply <plan>\n"
 	    "  pm-device-backend --check <plan>\n"
@@ -42,7 +42,7 @@ main(int argc, char **argv)
 	char err[512] = "";
 
 	if (argc == 2 && strcmp(argv[1], "--version") == 0) {
-		printf("pm-device-backend 0.4\n");
+		printf("pm-device-backend 0.5.0\n");
 		return 0;
 	}
 	if (argc == 2 && (strcmp(argv[1], "--help") == 0 ||

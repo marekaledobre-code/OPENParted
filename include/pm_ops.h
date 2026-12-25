@@ -156,6 +156,8 @@ int pm_plan_load(const char *path, PmDevicePlan *out, char *err,
 
 /* Czytelny opis operacji do kolejki/podglądu. */
 void pm_op_describe(const PmOperation *op, char *out, size_t outlen);
+void pm_op_describe_translated(const PmOperation *op, char *out, size_t outlen,
+    const char *(*translate)(const char *));
 
 /* Największy wolny obszar (top-level lub wewnątrz partycji LABEL). */
 int pm_plan_largest_free(const PmDisk *disk, const char *parent_id,

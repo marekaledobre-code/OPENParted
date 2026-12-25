@@ -1,4 +1,4 @@
-# Makefile - Menedżer partycji OpenBSD 0.4
+# Makefile - Menedżer partycji OpenBSD 0.5.0
 #
 # Zgodny z make(1) OpenBSD (bmake) i z GNU make.
 #
@@ -35,11 +35,11 @@ HEADERS		= include/pm_ffs.h include/pm_model.h include/pm_detect.h \
 		  include/pm_theme.h include/pm_priv.h
 
 MODULES		= ffs main model detect_demo detect_openbsd priv_client image ops \
-		  identity pm_auth pm_types pm_theme gui_app gui_map
+		  identity pm_auth pm_types pm_theme pm_i18n gui_app gui_map
 OBJ		= build/main.o build/model.o build/detect_demo.o \
 		  build/detect_openbsd.o build/priv_client.o build/image.o \
 		  build/ops.o build/identity.o build/ffs.o build/pm_auth.o \
-		  build/pm_types.o build/pm_theme.o build/gui_app.o \
+		  build/pm_types.o build/pm_theme.o build/pm_i18n.o build/gui_app.o \
 		  build/gui_map.o
 
 BIN		= bin/openbsd-partition-manager
@@ -55,6 +55,7 @@ TEST_DEVICE_NULL = tests/test_device_null
 TEST_SCENARIOS	= tests/test_scenarios
 TEST_AUTH	= tests/test_auth
 TEST_TYPES	= tests/test_types
+TEST_I18N	= tests/test_i18n
 
 TEST_PQI	= tests/test_usb_pqi
 TEST_PQI_PLAN	= tests/usb_pqi_plan
@@ -173,12 +174,20 @@ $(TEST_TYPES): tests/test_types.c build/pm_types.o include/pm_types.h
 	$(CC) $(CSTD) $(WARN) -Werror $(CFLAGS) -Iinclude \
 	    tests/test_types.c build/pm_types.o -o $(TEST_TYPES)
 
+$(TEST_I18N): tests/test_i18n.c build/pm_i18n.o build/model.o \
+	    build/image.o build/ops.o build/identity.o build/ffs.o \
+	    build/pm_types.o include/pm_i18n.h include/pm_ops.h
+	$(CC) $(ALL_CFLAGS) tests/test_i18n.c build/pm_i18n.o \
+	    build/model.o build/image.o build/ops.o build/identity.o \
+	    build/ffs.o build/pm_types.o -o $(TEST_I18N) $(PKG_LIBS)
+
 $(TEST_PNG): tests/png_check.c
 	$(CC) $(CSTD) $(WARN) -Werror $(CFLAGS) $(CAIRO_CFLAGS) \
 	    tests/png_check.c -o $(TEST_PNG) $(CAIRO_LIBS) -lm
 
 test: all $(TEST_MODEL) $(TEST_DETECT) $(TEST_IMAGE) $(TEST_OPS) \
 	    $(TEST_DEVICE) $(TEST_DEVICE_NULL) $(TEST_SCENARIOS) $(TEST_AUTH) $(TEST_TYPES) \
+	    $(TEST_I18N) \
 	    $(TEST_PNG) $(TEST_PQI)
 	@echo "== Testy jednostkowe modelu =="
 	./$(TEST_MODEL)
@@ -201,10 +210,13 @@ test: all $(TEST_MODEL) $(TEST_DETECT) $(TEST_IMAGE) $(TEST_OPS) \
 	./$(TEST_AUTH)
 	@echo "== Katalog typów partycji i systemów plików =="
 	./$(TEST_TYPES)
+	@echo "== Interfejs EN/PL =="
+	./$(TEST_I18N)
 	@echo "== Audyt statyczny źródeł =="
 	sh tests/audit_source.sh
 	@echo "== Test GUI =="
 	sh tests/run_gui_test.sh
+	sh tests/run_gui_language_test.sh
 	@echo "== Test GUI obrazu (operacje) =="
 	sh tests/run_gui_image_test.sh
 	@echo "== Test GUI Linux + ext4 (obraz) =="
@@ -239,7 +251,7 @@ linux-ext-test: all tests/linux_ext_plan
 clean:
 	rm -rf build bin $(TEST_MODEL) $(TEST_DETECT) $(TEST_IMAGE) \
 	    $(TEST_OPS) $(TEST_DEVICE) $(TEST_DEVICE_NULL) $(TEST_SCENARIOS) $(TEST_AUTH) \
-	    $(TEST_TYPES) $(TEST_PNG) $(TEST_PQI) tests/linux_ext_plan \
+	    $(TEST_TYPES) $(TEST_I18N) $(TEST_PNG) $(TEST_PQI) tests/linux_ext_plan \
 	    tests/out tmp
 
 # Native resize regression; creates only private regular image files.
@@ -350,3 +362,5 @@ gui-format-test: $(OBJ) tests/test_gui_formats.c
 	Xvfb $$DISPLAY -screen 0 1280x800x24 -nolisten tcp >tests/out/format-x.log 2>&1 & pid=$$!; \
 	trap 'kill $$pid' EXIT; sleep 1; kill -0 $$pid && tests/out/test_gui_formats
 
+
+build/pm_i18n.o: src/pm_i18n_catalog.h

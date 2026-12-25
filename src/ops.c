@@ -2736,11 +2736,20 @@ pm_plan_execute_device(const char *device, const PmDisk *disk,
 	return -1;
 }
 
+static const char *
+pm_op_identity(const char *text)
+{
+	return text;
+}
+
 void
-pm_op_describe(const PmOperation *op, char *out, size_t outlen)
+pm_op_describe_translated(const PmOperation *op, char *out, size_t outlen,
+    const char *(*translate)(const char *))
 {
 	char size[32];
 
+	if (translate == NULL)
+		translate = pm_op_identity;
 	if (out == NULL || outlen == 0)
 		return;
 	if (op == NULL) {
@@ -2751,51 +2760,57 @@ pm_op_describe(const PmOperation *op, char *out, size_t outlen)
 	switch (op->kind) {
 	case PM_OP_CREATE:
 		snprintf(out, outlen,
-		    "Utwórz %s: %s, start LBA %llu, rozmiar %s%s%s",
-		    op->level == PM_KIND_LABEL ? "partycję disklabel" :
-		    "partycję", op->type,
+		    translate("Utwórz %s: %s, start LBA %llu, rozmiar %s%s%s"),
+		    op->level == PM_KIND_LABEL ? translate("partycję disklabel") :
+		    translate("partycję"), op->type,
 		    (unsigned long long)op->start_lba, size,
 		    op->fs[0] != '\0' ? ", fs " : "",
 		    op->fs);
 		break;
 	case PM_OP_DELETE:
-		snprintf(out, outlen, "Usuń partycję %s", op->target_id);
+		snprintf(out, outlen, translate("Usuń partycję %s"), op->target_id);
 		break;
 	case PM_OP_RESIZE:
 		if (op->backup_dir[0] != '\0')
-			snprintf(out, outlen, "Zmień rozmiar %s na %s (kopia dump: %s)",
+			snprintf(out, outlen, translate("Zmień rozmiar %s na %s (kopia dump: %s)"),
 			    op->target_id, size, op->backup_dir);
 		else
-			snprintf(out, outlen, "Zmień rozmiar %s na %s%s",
+			snprintf(out, outlen, translate("Zmień rozmiar %s na %s%s"),
 			    op->target_id, size, op->grow_fs ? " (+RESIZE FS)" : "");
 		break;
 	case PM_OP_FORMAT:
-		snprintf(out, outlen, "Formatuj %s jako %s", op->target_id,
+		snprintf(out, outlen, translate("Formatuj %s jako %s"), op->target_id,
 		    op->fs);
 		break;
 	case PM_OP_GROWFS:
-		snprintf(out, outlen, "Powiększ system plików na %s",
+		snprintf(out, outlen, translate("Powiększ system plików na %s"),
 		    op->target_id);
 		break;
 	case PM_OP_MOVE:
 		snprintf(out, outlen,
-		    "Przenieś %s na LBA %llu (kopiowanie danych z weryfikacją skrótu)",
+		    translate("Przenieś %s na LBA %llu (kopiowanie danych z weryfikacją skrótu)"),
 		    op->target_id, (unsigned long long)op->start_lba);
 		break;
 	case PM_OP_TO_LOGICAL:
 		snprintf(out, outlen,
-		    "Skonwertuj %s w partycję logiczną: Extended od LBA %llu (%s), "
-		    "dane kopiowane i weryfikowane", op->target_id,
+		    translate("Skonwertuj %s w partycję logiczną: Extended od LBA %llu (%s), "
+		    "dane kopiowane i weryfikowane"), op->target_id,
 		    (unsigned long long)op->start_lba, size);
 		break;
 	case PM_OP_INIT_TABLE:
-		snprintf(out, outlen, "Utwórz nową tablicę %s",
+		snprintf(out, outlen, translate("Utwórz nową tablicę %s"),
 		    op->level == PM_KIND_GPT ? "GPT" : "MBR");
 		break;
 	default:
-		snprintf(out, outlen, "Nieznana operacja");
+		snprintf(out, outlen, "%s", translate("Nieznana operacja"));
 		break;
 	}
+}
+
+void
+pm_op_describe(const PmOperation *op, char *out, size_t outlen)
+{
+	pm_op_describe_translated(op, out, outlen, NULL);
 }
 
 uint64_t

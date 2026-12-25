@@ -11,6 +11,7 @@
  * partycji GPT/MBR, która je zawiera.
  */
 #include "pm_gui_map.h"
+#include "pm_i18n.h"
 #include "pm_theme.h"
 
 #include <cairo.h>
@@ -229,6 +230,7 @@ draw_text_center(cairo_t *cr, double cx, double cy, double maxw,
 	GString *fit;
 	glong len;
 
+	text = pm_tr(text);
 	if (text == NULL || text[0] == '\0' || maxw < 8.0)
 		return;
 	cairo_select_font_face(cr, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL,
@@ -359,7 +361,7 @@ draw_free_box(cairo_t *cr, double x, double y, double w, double h,
 		cairo_stroke(cr);
 	}
 	pm_human_size(reg->size_bytes, sizebuf, sizeof sizebuf);
-	snprintf(label, sizeof label, "Wolne %s", sizebuf);
+	snprintf(label, sizeof label, pm_tr("Wolne %s"), sizebuf);
 	if (w > 84)
 		draw_text_center_ink(cr, x + w / 2, y + h / 2 + 3, w - 8,
 		    label, h >= 30 ? 9.5 : 8.5, selected ? 1 : 0);
@@ -393,10 +395,10 @@ draw_empty(cairo_t *cr, int width, int height)
 	    CAIRO_FONT_WEIGHT_NORMAL);
 	cairo_set_font_size(cr, 11.0);
 
-	cairo_text_extents(cr, "Brak danych o partycjach", &ext);
+	cairo_text_extents(cr, pm_tr("Brak danych o partycjach"), &ext);
 	cairo_move_to(cr, (width - ext.x_advance) / 2,
 	    height / 2.0 + ext.height / 2.0);
-	cairo_show_text(cr, "Brak danych o partycjach");
+	cairo_show_text(cr, pm_tr("Brak danych o partycjach"));
 }
 
 static void
@@ -623,7 +625,7 @@ draw_absolute(PmMap *map, cairo_t *cr, int width, int height)
 				char note[64];
 
 				snprintf(note, sizeof note,
-				    "%zu bez położenia", unknown);
+				    pm_tr("%zu bez położenia"), unknown);
 				draw_text_center_ink(cr, px + pw + 46, row_y + 16,
 				    88, note, 8.0, 0);
 			}
@@ -824,10 +826,10 @@ on_query_tooltip(GtkWidget *widget, gint x, gint y, gboolean keyboard_mode,
 		pm_human_size(fr->start_bytes, startbuf, sizeof startbuf);
 		pm_human_size(fr->size_bytes, sizebuf, sizeof sizebuf);
 		markup = g_markup_printf_escaped(
-		    "<b>Wolna przestrzeń (nieprzydzielona)</b>\n"
+		    pm_tr("<b>Wolna przestrzeń (nieprzydzielona)</b>\n"
 		    "Obszar: %s\nRozmiar: %s\nPoczątek: %s (LBA %llu)\n"
-		    "Sektory: %llu\n<i>Kliknij i użyj „Utwórz”, aby utworzyć partycję.</i>",
-		    map->segs[idx].parent_id[0] ? map->segs[idx].parent_id : "poziom dysku",
+		    "Sektory: %llu\n<i>Kliknij i użyj „Utwórz”, aby utworzyć partycję.</i>"),
+		    map->segs[idx].parent_id[0] ? map->segs[idx].parent_id : pm_tr("poziom dysku"),
 		    sizebuf, startbuf, (unsigned long long)fr->start_lba,
 		    (unsigned long long)fr->size_lba);
 		gtk_tooltip_set_markup(tooltip, markup);
@@ -838,20 +840,21 @@ on_query_tooltip(GtkWidget *widget, gint x, gint y, gboolean keyboard_mode,
 	if (p->start_known)
 		pm_size_details(p->start, p->sector_size, startbuf, sizeof startbuf);
 	else
-		snprintf(startbuf, sizeof startbuf, "nieznany");
+		snprintf(startbuf, sizeof startbuf, "%s", pm_tr("nieznany"));
 	if (p->size_known)
 		pm_size_details(p->size, p->sector_size, sizebuf, sizeof sizebuf);
 	else
-		snprintf(sizebuf, sizeof sizebuf, "nieznany");
+		snprintf(sizebuf, sizeof sizebuf, "%s", pm_tr("nieznany"));
 	snprintf(cat, sizeof cat, "%s", pm_part_category(p));
 	markup = g_markup_printf_escaped(
-	    "<b>%s</b>\nTyp: %s\nKategoria: %s\nSystem plików: %s\n"
-	    "Rozmiar: %s\nPoczątek: %s\nPunkt montowania: %s\nPoziom: %s",
-	    p->id, p->type[0] ? p->type : "—", cat,
+	    pm_tr("<b>%s</b>\nTyp: %s\nKategoria: %s\nSystem plików: %s\n"
+	    "Rozmiar: %s\nPoczątek: %s\nPunkt montowania: %s\nPoziom: %s"),
+	    p->id, p->type[0] ? p->type : "—", pm_tr(cat),
 	    p->fs[0] ? p->fs : "—", sizebuf, startbuf,
 	    p->mount[0] ? p->mount : "—",
-	    p->kind == PM_KIND_LABEL ? "partycja disklabel" :
-	    p->kind == PM_KIND_LOGICAL ? "partycja logiczna EBR" : "partycja GPT/MBR");
+	    p->kind == PM_KIND_LABEL ? pm_tr("partycja disklabel") :
+	    p->kind == PM_KIND_LOGICAL ? pm_tr("partycja logiczna EBR") :
+	    pm_tr("partycja GPT/MBR"));
 	gtk_tooltip_set_markup(tooltip, markup);
 	g_free(markup);
 	return TRUE;

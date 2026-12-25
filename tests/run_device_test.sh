@@ -34,8 +34,8 @@ EOF
 chmod 0600 "$plan"
 
 echo "== Test backendu urządzeń =="
-if "$BIN" --version | grep -q "0.4"; then
-	ok "wersja backendu 0.4"
+if "$BIN" --version | grep -q "0.5.0"; then
+	ok "wersja backendu 0.5.0"
 else
 	bad "wersja backendu"
 fi
