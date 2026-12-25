@@ -599,6 +599,7 @@
 	{ "Odczyt kompletny — operacje zapisu możliwe po autoryzacji doas.", "Complete reading - writing operations possible after doas authorization." },
 	{ "Odczyt kopii: %s", "Copy reading: %s" },
 	{ "Odczyt partycji nie powiódł się", "Partition read failed" },
+	{ "Odczyt pełnej tablicy przez pm-priv-helper; zapis wymaga doas i osobnego backendu. Odczyt kompletny — operacje zapisu możliwe po autoryzacji doas.", "Full partition table read by pm-priv-helper; writing requires doas and a separate backend. Read complete — write operations are available after doas authorization." },
 	{ "Odczytano %zu dysk(ów). Operacje zapisu wymagają kompletnego odczytu i autoryzacji doas.", "%zu disk(s) read. Write operations require complete read and doas authorization." },
 	{ "Odmowa zapisu disklabel do partycji %s (nie jest kontenerem OpenBSD)", "Disklabel refusing to write to partition %s (not an OpenBSD container)" },
 	{ "Odśwież", "Refresh" },

@@ -41,6 +41,11 @@ main(void)
 	if (strcmp(message, "The sd0a partition is mounted (/). Unmount it before growfs.") != 0)
 		return 11;
 	g_free(message);
+	message = pm_tr_message("Odczyt pełnej tablicy przez pm-priv-helper; zapis wymaga doas i osobnego backendu. Odczyt kompletny — operacje zapisu możliwe po autoryzacji doas.");
+	if (strcmp(message, "Full partition table read by pm-priv-helper; writing requires doas and a separate backend. Read complete — write operations are available after doas authorization.") != 0 ||
+	    strcmp(pm_tr("Kopiowanie danych"), "Copying data") != 0)
+		return 16;
+	g_free(message);
 	message = pm_tr_message("Przenieś sd0a (1.0 MiB) na początek wolnego obszaru: LBA 2048–4095 [kopiowanie w miejscu]");
 	if (strcmp(message, "Move sd0a (1.0 MiB) to the start of the free space: LBA 2048–4095 [in-place copy]") != 0) {
 		fprintf(stderr, "move option: %s\n", message);

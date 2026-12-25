@@ -6490,11 +6490,11 @@ app_scan_move_progress(PmApp *app, const char *buf, size_t len)
 				if (rate > 0 && (stage == PM_MOVE_COPY ||
 				    stage == PM_MOVE_VERIFY))
 					snprintf(label, sizeof label,
-					    "%s: %.1f%% (%.1f MiB/s)", names[stage],
+					    "%s: %.1f%% (%.1f MiB/s)", pm_tr(names[stage]),
 					    percent, rate);
 				else
 					snprintf(label, sizeof label, "%s: %.1f%%",
-					    names[stage], percent);
+					    pm_tr(names[stage]), percent);
 				if (app->progress_label != NULL)
 					gtk_label_set_text(GTK_LABEL(
 					    app->progress_label), label);
