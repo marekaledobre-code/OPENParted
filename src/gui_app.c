@@ -3298,6 +3298,19 @@ resize_dry_run(PmApp *app)
 			    "Weryfikacja tablicy alokacji klastrów FAT i aktualizacja BPB/FSInfo (%s → %llu B).\n",
 			    path, (unsigned long long)(op->size_lba * ss));
 			if (shrink) g_string_append(text, "Dopiero potem zmniejszenie granic partycji.\n");
+		} else if (op->grow_fs &&
+		    (strcasecmp(p->fs, "ufs1") == 0 || strcasecmp(p->fs, "ufs2") == 0 ||
+		    strcasecmp(p->fs, "ffsv1") == 0 || strcasecmp(p->fs, "ffsv2") == 0)) {
+			const char *tool = pm_grow_tool_path(p->fs, app->mode == PM_MODE_IMAGE);
+			uint64_t sectors = op->size_lba * (uint64_t)ss /
+			    ((strcasecmp(p->fs, "ufs1") == 0 || strcasecmp(p->fs, "ufs2") == 0) ? 512 : ss);
+			if (tool != NULL)
+				g_string_append_printf(text,
+				    "Granice → %s -y -s %llu %s; ponowny odczyt i weryfikacja FS.\n",
+				    tool, (unsigned long long)sectors, path);
+			else
+				g_string_append_printf(text,
+				    "Brak zaufanego narzędzia GROW dla %s.\n", p->fs);
 		} else if (op->grow_fs)
 			g_string_append_printf(text, "Granice → /sbin/fsck_ffs -fn %s → /sbin/growfs -y %s → /sbin/fsck_ffs -fn %s; odczyt rozmiaru FFS.\n", path, path, path);
 		else if (shrink)
