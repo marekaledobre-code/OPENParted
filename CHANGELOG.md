@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.0-dev — 2026-12-26 (pre-release / development)
+
+- **RESIZE LEFT (single-APPLY `MOVE + GROW`)**: added left-edge partition resize combining data relocation and filesystem growth in a single queued operation and `APPLY`, with unified `0.6.0-dev` versioning and EN/PL GUI messages.
+- **NetBSD FFSv1 native SHRINK**: implemented in-place FFSv1 shrink via `resize_netbsd` with pre-check, data relocation, post-shrink verification, and stage reporting; fixed 4096 B sector handling, partial cylinder-group sizing, and legacy superblock sync in `resize_netbsd`.
+- **NetBSD FFSv2, FreeBSD UFS1, and FreeBSD UFS2 offline SHRINK**: added safe offline migration (`migrate_bsd_ufs`) preserving file contents (including sparse holes), hardlinks, symlinks, special files, permissions, UID/GID, flags, nanosecond timestamps, UFS2 birthtimes, extended attributes/ACLs (`di_extb`, NetBSD `FS_UFS2EA_MAGIC`, FreeBSD `/.attribute`), superblock metadata, and FreeBSD CRC32C check-hashes; fail-closed on dirty filesystems, snapshots, WAPBL/SU+J/gjournal, quotas, indexed directories, or unknown flags.
+- **Ported BSD `fsck` tools & persistent sources**: ported upstream NetBSD 10 `fsck_ffs` (`fsck_netbsd`) and FreeBSD 14.3 `fsck_ffs` (`fsck_freebsd`) with `-O <byte_offset>` support, persisted `resize_netbsd` and `growfs_freebsd` sources (with standalone CRC32C) under `experimental/image-formats/bsd-tools/`, and added `experimental/image-formats/build-bsd-tools.sh`.
+- **FreeBSD formatter & 4096 B fixes**: fixed FreeBSD UFS1/UFS2 `maxblkspercg` default (resolving excessive CG counts and `ENOSPC` on large partitions), added O(1) sparse 4-argument formatting mode to `newfs_netbsd`/`newfs_freebsd`, and improved `run_tool` tail error reporting.
+- **Sparse tests up to 2 TiB**: verified sparse multi-CG shrinking up to 2 TiB → 1 TiB (NetBSD FFSv2 and FreeBSD UFS2) and 1 TiB → 512 GiB (FreeBSD UFS1), plus 100 GiB FreeBSD UFS1/UFS2 format and GROW.
+- **Physical-device fixes**: added explicit EN/PL diagnostics when `/usr/local/sbin/openparted` shrink tools are missing or signatures are unconfirmed, aligned `priv_client.c` foreign BSD confirmation to `ffs_size <= size`, added 4096 B sector-aligned bounce reads in `migrate_bsd_ufs` for raw `/dev/rsd*` devices, and exposed the workspace directory selector for offline BSD SHRINK in device mode.
+- **User-reported hardware tests on physical `sd1`**: NetBSD FFSv2 SHRINK `39.3 → 29.8 GiB`, FreeBSD UFS2 SHRINK `54.1 → 39.8 GiB`, and FreeBSD UFS2 follow-up GROW to `44.5 GiB` completed positively according to OPENParted's built-in verification (no separate external `fsck` on the physical disk is claimed).
+
 ## 0.5.0 — 2026-12-25
 
 - Added a shared English/Polish GUI translation mechanism. English is the default; the language switch updates the interface live and saves the choice in supported modes.

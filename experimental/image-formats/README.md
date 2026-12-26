@@ -4,7 +4,8 @@ Z katalogu projektu, jako zwykły użytkownik:
 
     sh experimental/image-formats/build.sh
     sh experimental/image-formats/build-ports.sh
-    make all tests/test_image
+    sh experimental/image-formats/build-bsd-tools.sh
+    make all tests/test_image tests/test_bsd_shrink
 
 Skrypt wykorzystuje archiwa z build/formats lub pobiera je z adresów w
 sources. Przed rozpakowaniem sprawdza SHA-256. Wymaga cc, curl, gmake, xz,
@@ -78,7 +79,7 @@ cd /home/jeruba/projects/openbsd-partition-manager-deepcode &&
 set -e
 d=/usr/local/sbin/openparted
 doas install -d -o root -g wheel -m 755 "$d"
-doas install -o root -g wheel -m 755 bin/mkexfatfs bin/mkudffs bin/mkfs.btrfs bin/mkfs.f2fs bin/mkfs.nilfs2 bin/hformat bin/newfs_hfs bin/newfs_freebsd bin/newfs_netbsd bin/mkfs.xfs "$d/"
+doas install -o root -g wheel -m 755 bin/mkexfatfs bin/mkudffs bin/mkfs.btrfs bin/mkfs.f2fs bin/mkfs.nilfs2 bin/hformat bin/newfs_hfs bin/newfs_freebsd bin/newfs_netbsd bin/mkfs.xfs bin/resize_netbsd bin/growfs_freebsd bin/fsck_netbsd bin/fsck_freebsd bin/migrate_bsd_ufs "$d/"
 ./install-resize-helper.sh --install
 ./install-resize-helper.sh --check
 )
