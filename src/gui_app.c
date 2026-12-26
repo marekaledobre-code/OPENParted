@@ -3552,6 +3552,10 @@ resize_dry_run(PmApp *app)
 				    tool, (unsigned long long)op->size_lba, path);
 			else
 				ui_string_append(text, "Brak zaufanego narzędzia SHRINK dla ffsv1.\n");
+		} else if (shrink && pm_fs_can_shrink_offline(p->fs, app->mode == PM_MODE_IMAGE)) {
+			g_string_append_printf(text,
+			    "Migracja offline %s: fsck → utworzenie mniejszego FS (%llu B) → migracja danych i metadanych → weryfikacja SHA-256 i fsck → zapis zweryfikowanego FS → zmniejszenie granic partycji.\n",
+			    p->fs, (unsigned long long)(op->size_lba * ss));
 		} else if (op->grow_fs &&
 		    (strcasecmp(p->fs, "ufs1") == 0 || strcasecmp(p->fs, "ufs2") == 0 ||
 		    strcasecmp(p->fs, "ffsv1") == 0 || strcasecmp(p->fs, "ffsv2") == 0)) {
@@ -5100,6 +5104,12 @@ resize_spin_changed(GtkSpinButton *spin, gpointer data)
 		gtk_label_set_text(GTK_LABEL(ctx->warning),
 		    "FFSv1 (SHRINK): kontrola integralności i miejsca → relokacja danych przez resize_netbsd → "
 		    "weryfikacja integralności i rozmiaru → zmniejszenie granic partycji.");
+	else if (ctx->part != NULL &&
+	    pm_fs_can_shrink_offline(ctx->part->fs, ctx->disk != NULL && ctx->disk->image_backed) &&
+	    n < ctx->current_lba)
+		gtk_label_set_text(GTK_LABEL(ctx->warning),
+		    "BSD SHRINK (migracja offline): fsck źródła → utworzenie mniejszego FS → migracja danych i metadanych → "
+		    "niezależna weryfikacja SHA-256 i fsck → zapis zweryfikowanego FS → zmniejszenie granic partycji.");
 	else if (ctx->fat && (n < ctx->current_lba || (growing && ctx->fs_resize)))
 		gtk_label_set_text(GTK_LABEL(ctx->warning),
 		    "FAT16/FAT32: weryfikacja wolnych klastrów w tablicy FAT oraz "
@@ -6635,6 +6645,7 @@ show_format_progress(PmApp *app, unsigned stage, unsigned percent)
 		"Kontrola integralności i dostępnego miejsca",
 		"Relokacja danych i zmniejszanie systemu plików",
 		"Weryfikacja integralności i rozmiaru systemu plików",
+		"Zapis zweryfikowanego systemu plików",
 		"Zmniejszanie granic partycji",
 		"Ponowny odczyt i aktualizacja wolnego miejsca"
 	};

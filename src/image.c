@@ -15,6 +15,7 @@
 #include "pm_types.h"
 
 #include <sys/stat.h>
+#include <sys/mount.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <sys/disklabel.h>
@@ -2502,7 +2503,8 @@ format_tail_snippet(const char *ring, size_t ring_cap, size_t pos, int wrapped,
 }
 
 static int
-run_tool(char *const argv[], char *err, size_t errlen)
+run_tool_ex(char *const argv[], char *out, size_t outlen, char *err,
+    size_t errlen)
 {
 	int pipefd[2];
 	pid_t pid;
@@ -2624,7 +2626,15 @@ run_tool(char *const argv[], char *err, size_t errlen)
 		}
 		return -1;
 	}
+	if (out != NULL && outlen > 0)
+		format_tail_snippet(ring, sizeof ring, pos, wrapped, out, outlen);
 	return 0;
+}
+
+static int
+run_tool(char *const argv[], char *err, size_t errlen)
+{
+	return run_tool_ex(argv, NULL, 0, err, errlen);
 }
 
 static _Thread_local PmFormatProgress format_cb;
@@ -2987,9 +2997,9 @@ format_gap(int fd, const char *fs, uint64_t size, uint32_t ss,
 }
 
 static int
-copy_temp_to_image(const char *tmp, const char *path, uint64_t offset,
+copy_temp_to_image_stage(const char *tmp, const char *path, uint64_t offset,
     uint64_t size, int sparse, int device, const char *fs, uint32_t ss,
-    char *err, size_t errlen)
+    unsigned prog_stage, char *err, size_t errlen)
 {
 	static const uint64_t mirrors[] = { 64ULL << 20, 256ULL << 30 };
 	uint64_t first = size, last = size, boundary = 0, limit;
@@ -3061,10 +3071,12 @@ copy_temp_to_image(const char *tmp, const char *path, uint64_t offset,
 			    strerror(errno));
 			goto done;
 		}
-		next = 20 + (unsigned)(65.0 * (pos + n) / size);
+		next = prog_stage == PM_SHRINK_WRITE ?
+		    74 + (unsigned)(12.0 * (pos + n) / size) :
+		    20 + (unsigned)(65.0 * (pos + n) / size);
 		if (fs && next != percent) {
 			percent = next;
-			pm_format_progress(PM_FMT_WRITE, percent);
+			pm_format_progress(prog_stage, percent);
 		}
 		pos += (uint64_t)n;
 	}
@@ -3073,7 +3085,7 @@ copy_temp_to_image(const char *tmp, const char *path, uint64_t offset,
 		    "Tymczasowy system plików ma nieoczekiwany rozmiar");
 		goto done;
 	}
-	if (fs && device)
+	if (fs && device && prog_stage == PM_FMT_WRITE)
 		pm_format_progress(PM_FMT_SYNC, 86);
 	if (device && fsync(out) < 0) {
 		snprintf(err, errlen, "FORMAT fsync: %s", strerror(errno));
@@ -3087,6 +3099,15 @@ done:
 		close(out);
 	free(buf);
 	return rc;
+}
+
+static int
+copy_temp_to_image(const char *tmp, const char *path, uint64_t offset,
+    uint64_t size, int sparse, int device, const char *fs, uint32_t ss,
+    char *err, size_t errlen)
+{
+	return copy_temp_to_image_stage(tmp, path, offset, size, sparse, device,
+	    fs, ss, PM_FMT_WRITE, err, errlen);
 }
 
 /* Linux swap v1, 4 KiB pages. The first page holds the header. */
@@ -5110,4 +5131,272 @@ pm_ffsv1_shrink_guarded(const char *path, uint64_t old_bytes,
 		return -1;
 	}
 	return 0;
+}
+
+static int
+run_bsd_fsck(const char *fsck_tool, const char *fs, const char *path,
+    uint64_t offset, char *err, size_t errlen)
+{
+	char ofsbuf[32];
+	char *argv[9];
+	int n = 0;
+
+	argv[n++] = (char *)fsck_tool;
+	if (strcasecmp(fs, "ffsv1") == 0 || strcasecmp(fs, "ffsv2") == 0)
+		argv[n++] = "-F";
+	argv[n++] = "-f";
+	argv[n++] = "-n";
+	if (offset != 0) {
+		snprintf(ofsbuf, sizeof ofsbuf, "%llu", (unsigned long long)offset);
+		argv[n++] = "-O";
+		argv[n++] = ofsbuf;
+	}
+	argv[n++] = (char *)path;
+	argv[n] = NULL;
+	return run_tool(argv, err, errlen);
+}
+
+int
+pm_bsd_migrate_shrink_guarded(const char *src_path, uint64_t part_ofs,
+    uint64_t old_bytes, uint64_t new_bytes, const char *fs, uint32_t ss,
+    int image_backend, const char *dst_path, uint64_t dst_ofs,
+    const char *work_dir, char *recovery_out, size_t recovery_len,
+    int (*guard)(void *, char *, size_t), void *data, char *err, size_t errlen)
+{
+	const char *newfs_tool, *fsck_tool, *mig_tool, *var, *ver, *wdir;
+	char ofsbuf[32], oldbuf[32], newbuf[32], ssbuf[16];
+	char outbuf[512], tool_err[512];
+	char dir[PATH_MAX], tmp_img[PATH_MAX];
+	char *argv[10];
+	struct statfs sfs;
+	uint64_t used_bytes = 0, avail_bytes = 0, need_work = 0;
+	const char *uptr;
+	int fd, n, rc = -1, keep_recovery = 0;
+
+	if (recovery_out != NULL && recovery_len > 0)
+		recovery_out[0] = '\0';
+	if (fs == NULL || !pm_fs_can_shrink_offline(fs, image_backend)) {
+		snprintf(err, errlen,
+		    "SHRINK %s: brak zaufanych narzędzi migracji offline",
+		    fs ? fs : "?");
+		return -1;
+	}
+	if (strcasecmp(fs, "ffsv2") == 0) {
+		var = "ffsv2";
+		ver = "2";
+	} else if (strcasecmp(fs, "ufs1") == 0) {
+		var = "ufs1";
+		ver = "1";
+	} else if (strcasecmp(fs, "ufs2") == 0) {
+		var = "ufs2";
+		ver = "2";
+	} else {
+		snprintf(err, errlen, "SHRINK %s: nieobsługiwany wariant BSD", fs);
+		return -1;
+	}
+	newfs_tool = pm_fs_tool_path(fs, image_backend);
+	fsck_tool = pm_fsck_tool_path(fs, image_backend);
+	mig_tool = pm_migrate_tool_path(image_backend);
+	if (newfs_tool == NULL || fsck_tool == NULL || mig_tool == NULL ||
+	    (!image_backend && (!resize_tool_trusted(newfs_tool) ||
+	    !resize_tool_trusted(fsck_tool) || !resize_tool_trusted(mig_tool)))) {
+		snprintf(err, errlen,
+		    "SHRINK %s: brak zaufanych narzędzi newfs/fsck/migrate_bsd_ufs", var);
+		return -1;
+	}
+	if (ss == 0)
+		ss = 512;
+	if (new_bytes < (8ULL << 20) || new_bytes % 4096 != 0 ||
+	    new_bytes % ss != 0 || new_bytes >= old_bytes) {
+		snprintf(err, errlen,
+		    "SHRINK %s: nieprawidłowy docelowy rozmiar (%llu B)",
+		    var, (unsigned long long)new_bytes);
+		return -1;
+	}
+	if (guard != NULL && guard(data, err, errlen) != 0)
+		return -1;
+
+	/* Stage 1: independent source fsck, metadata/feature check & workspace space check. */
+	pm_format_progress(PM_SHRINK_CHECK, 10);
+	if (run_bsd_fsck(fsck_tool, var, src_path, part_ofs, tool_err,
+	    sizeof tool_err) != 0) {
+		snprintf(err, errlen,
+		    "SHRINK %s: źródłowy system plików nie przeszedł kontroli fsck: %s",
+		    var, tool_err);
+		return -1;
+	}
+	snprintf(ofsbuf, sizeof ofsbuf, "%llu", (unsigned long long)part_ofs);
+	snprintf(oldbuf, sizeof oldbuf, "%llu", (unsigned long long)old_bytes);
+	snprintf(newbuf, sizeof newbuf, "%llu", (unsigned long long)new_bytes);
+	snprintf(ssbuf, sizeof ssbuf, "%u", ss);
+
+	n = 0;
+	argv[n++] = (char *)mig_tool;
+	argv[n++] = "--check";
+	argv[n++] = (char *)var;
+	argv[n++] = (char *)src_path;
+	argv[n++] = ofsbuf;
+	argv[n++] = oldbuf;
+	argv[n++] = newbuf;
+	argv[n] = NULL;
+	outbuf[0] = '\0';
+	if (run_tool_ex(argv, outbuf, sizeof outbuf, tool_err, sizeof tool_err) != 0) {
+		snprintf(err, errlen,
+		    "SHRINK %s: kontrola źródłowego FS nie powiodła się: %s",
+		    var, tool_err);
+		return -1;
+	}
+	uptr = strstr(outbuf, "used_bytes=");
+	if (uptr != NULL)
+		used_bytes = strtoull(uptr + 11, NULL, 10);
+
+	wdir = (work_dir != NULL && work_dir[0] != '\0') ? work_dir : getenv("TMPDIR");
+	if (wdir == NULL || wdir[0] == '\0')
+		wdir = "/tmp";
+	if (statfs(wdir, &sfs) != 0) {
+		snprintf(err, errlen,
+		    "SHRINK %s: nie można sprawdzić wolnego miejsca w %s: %s",
+		    var, wdir, strerror(errno));
+		return -1;
+	}
+	avail_bytes = sfs.f_bavail > 0 ?
+	    (uint64_t)sfs.f_bavail * (uint64_t)sfs.f_bsize : 0;
+	need_work = used_bytes + (used_bytes / 4) + (new_bytes / 1024) + (32ULL << 20);
+	if (avail_bytes < need_work) {
+		snprintf(err, errlen,
+		    "SHRINK %s: za mało wolnego miejsca roboczego w %s (%llu B dostępne, wymagane >= %llu B)",
+		    var, wdir, (unsigned long long)avail_bytes,
+		    (unsigned long long)need_work);
+		return -1;
+	}
+
+	if (snprintf(dir, sizeof dir, "%s/openparted-bsdshrink-XXXXXX", wdir) >=
+	    (int)sizeof dir || mkdtemp(dir) == NULL) {
+		snprintf(err, errlen,
+		    "SHRINK %s: nie można utworzyć katalogu roboczego w %s: %s",
+		    var, wdir, strerror(errno));
+		return -1;
+	}
+	if (snprintf(tmp_img, sizeof tmp_img, "%s/target.img", dir) >=
+	    (int)sizeof tmp_img) {
+		rmdir(dir);
+		snprintf(err, errlen, "SHRINK %s: ścieżka robocza zbyt długa", var);
+		return -1;
+	}
+	fd = open(tmp_img, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+	if (fd < 0) {
+		rmdir(dir);
+		snprintf(err, errlen,
+		    "SHRINK %s: nie można utworzyć pliku roboczego: %s",
+		    var, strerror(errno));
+		return -1;
+	}
+	close(fd);
+
+	/* Stage 2: create smaller target FS (O(1) sparse) and migrate data + metadata. */
+	pm_format_progress(PM_SHRINK_RELOC, 28);
+	n = 0;
+	argv[n++] = (char *)newfs_tool;
+	argv[n++] = (char *)ver;
+	argv[n++] = ssbuf;
+	argv[n++] = tmp_img;
+	argv[n++] = newbuf;
+	argv[n] = NULL;
+	if (run_tool(argv, tool_err, sizeof tool_err) != 0) {
+		snprintf(err, errlen,
+		    "SHRINK %s: tworzenie mniejszego FS nie powiodło się: %s",
+		    var, tool_err);
+		goto done;
+	}
+
+	pm_format_progress(PM_SHRINK_RELOC, 42);
+	n = 0;
+	argv[n++] = (char *)mig_tool;
+	argv[n++] = "--migrate";
+	argv[n++] = (char *)var;
+	argv[n++] = (char *)src_path;
+	argv[n++] = ofsbuf;
+	argv[n++] = oldbuf;
+	argv[n++] = tmp_img;
+	argv[n] = NULL;
+	if (run_tool(argv, tool_err, sizeof tool_err) != 0) {
+		snprintf(err, errlen,
+		    "SHRINK %s: migracja danych nie powiodła się: %s",
+		    var, tool_err);
+		goto done;
+	}
+
+	/* Stage 3: independent fsck + full SHA-256/metadata/ACL verification BEFORE any write. */
+	pm_format_progress(PM_SHRINK_VERIFY, 60);
+	if (run_bsd_fsck(fsck_tool, var, tmp_img, 0, tool_err, sizeof tool_err) != 0) {
+		snprintf(err, errlen,
+		    "SHRINK %s: weryfikacja fsck obrazu docelowego nie powiodła się: %s",
+		    var, tool_err);
+		goto done;
+	}
+
+	pm_format_progress(PM_SHRINK_VERIFY, 68);
+	n = 0;
+	argv[n++] = (char *)mig_tool;
+	argv[n++] = "--verify";
+	argv[n++] = (char *)var;
+	argv[n++] = (char *)src_path;
+	argv[n++] = ofsbuf;
+	argv[n++] = oldbuf;
+	argv[n++] = tmp_img;
+	argv[n] = NULL;
+	if (run_tool(argv, tool_err, sizeof tool_err) != 0) {
+		snprintf(err, errlen,
+		    "SHRINK %s: weryfikacja SHA-256 i metadanych nie powiodła się: %s",
+		    var, tool_err);
+		goto done;
+	}
+
+	/* Stage 4: write verified target FS to destination (skipping empty CG tails). */
+	if (guard != NULL && guard(data, err, errlen) != 0)
+		goto done;
+	pm_format_progress(PM_SHRINK_WRITE, 74);
+	if (copy_temp_to_image_stage(tmp_img, dst_path, dst_ofs, new_bytes, 0,
+	    !image_backend, var, ss, PM_SHRINK_WRITE, tool_err,
+	    sizeof tool_err) != 0) {
+		if (!image_backend) {
+			keep_recovery = 1;
+			if (recovery_out != NULL && recovery_len > 0)
+				snprintf(recovery_out, recovery_len, "%s", tmp_img);
+			snprintf(err, errlen,
+			    "SHRINK %s: zapis zweryfikowanego FS nie powiódł się (%s); zweryfikowany obraz zachowano do odzyskania w %s",
+			    var, tool_err, tmp_img);
+		} else {
+			snprintf(err, errlen,
+			    "SHRINK %s: zapis zweryfikowanego FS do kopii roboczej nie powiódł się: %s",
+			    var, tool_err);
+		}
+		goto done;
+	}
+
+	/* Post-write independent fsck on destination before shrinking partition boundaries. */
+	if (run_bsd_fsck(fsck_tool, var, dst_path, dst_ofs, tool_err,
+	    sizeof tool_err) != 0) {
+		if (!image_backend) {
+			keep_recovery = 1;
+			if (recovery_out != NULL && recovery_len > 0)
+				snprintf(recovery_out, recovery_len, "%s", tmp_img);
+			snprintf(err, errlen,
+			    "SHRINK %s: kontrola fsck po zapisie nie powiodła się (%s); zweryfikowany obraz zachowano do odzyskania w %s",
+			    var, tool_err, tmp_img);
+		} else {
+			snprintf(err, errlen,
+			    "SHRINK %s: kontrola fsck po zapisie do kopii nie powiodła się: %s",
+			    var, tool_err);
+		}
+		goto done;
+	}
+
+	rc = 0;
+done:
+	if (!keep_recovery) {
+		unlink(tmp_img);
+		rmdir(dir);
+	}
+	return rc;
 }

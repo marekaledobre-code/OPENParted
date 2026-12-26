@@ -175,13 +175,19 @@ capability_and_rejection_tests(void)
 	uint64_t min_lba, max_lba;
 	int can_shrink = 0, can_grow = 0;
 	char reason[256], err[512];
-	const char *unsupported[] = { "ffsv2", "ufs1", "ufs2", "ffs" };
+	const char *unsupported[] = { "ufs1", "ufs2", "ffs" };
 	size_t i;
 
 	check(pm_fs_can_shrink_native("ffsv1", 1) == 1,
 	    "pm_fs_can_shrink_native(ffsv1, image) == 1");
 	check(pm_fs_can_shrink_native("ffsv2", 1) == 0,
 	    "pm_fs_can_shrink_native(ffsv2, image) == 0");
+	check(pm_fs_can_shrink_offline("ffsv2", 1) == 1,
+	    "pm_fs_can_shrink_offline(ffsv2, image) == 1");
+	check(pm_fs_can_shrink_offline("ufs1", 1) == 0,
+	    "pm_fs_can_shrink_offline(ufs1, image) == 0 (stage 1)");
+	check(pm_fs_can_shrink_offline("ufs2", 1) == 0,
+	    "pm_fs_can_shrink_offline(ufs2, image) == 0 (stage 1)");
 	check(pm_fs_can_shrink_native("ufs1", 1) == 0,
 	    "pm_fs_can_shrink_native(ufs1, image) == 0");
 	check(pm_fs_can_shrink_native("ufs2", 1) == 0,
@@ -513,6 +519,394 @@ e2e_shrink_and_errors_test(uint32_t ss)
 	}
 }
 
+
+#include <signal.h>
+
+static int
+run_fsck_at(const char *fs, const char *imgpath, uint64_t ofs)
+{
+	char ofsbuf[32];
+	char *argv[8];
+	int n = 0;
+
+	snprintf(ofsbuf, sizeof ofsbuf, "%llu", (unsigned long long)ofs);
+	if (strcasecmp(fs, "ffsv2") == 0) {
+		argv[n++] = (char *)"bin/fsck_netbsd";
+		argv[n++] = (char *)"-F";
+	} else {
+		argv[n++] = (char *)"bin/fsck_freebsd";
+	}
+	argv[n++] = (char *)"-f";
+	argv[n++] = (char *)"-n";
+	if (ofs != 0) {
+		argv[n++] = (char *)"-O";
+		argv[n++] = ofsbuf;
+	}
+	argv[n++] = (char *)imgpath;
+	argv[n] = NULL;
+	return run_cmd(argv);
+}
+
+static int
+run_verify_against(const char *fs, const char *ref_part, uint64_t ref_bytes,
+    const char *imgpath, uint64_t dst_ofs, uint64_t dst_bytes)
+{
+	/* Verify dst slice against ref_part (migrate_bsd_ufs --verify expects dst at ofs 0,
+	 * so we swap src/dst: src = imgpath@dst_ofs, dst = ref_part@0 — verification is symmetric!). */
+	char ofsbuf[32], dbytesbuf[32];
+	char *argv[9];
+
+	(void)ref_bytes;
+	snprintf(ofsbuf, sizeof ofsbuf, "%llu", (unsigned long long)dst_ofs);
+	snprintf(dbytesbuf, sizeof dbytesbuf, "%llu", (unsigned long long)dst_bytes);
+	argv[0] = (char *)"bin/migrate_bsd_ufs";
+	argv[1] = (char *)"--verify";
+	argv[2] = (char *)fs;
+	argv[3] = (char *)imgpath;
+	argv[4] = ofsbuf;
+	argv[5] = dbytesbuf;
+	argv[6] = (char *)ref_part;
+	argv[7] = NULL;
+	return run_cmd(argv);
+}
+
+static void
+e2e_offline_bsd_shrink_test(const char *fs, const char *ptype, uint32_t ss)
+{
+	char tmpl[] = "/tmp/pm_bsd_off_XXXXXX";
+	char imgpath[256], refpath[256], badimg[256], err[512], label[160];
+	char hash_before[65], hash_after[65], ofsbuf[32], ssbuf[16], szbuf[32];
+	PmDisk disk, out;
+	memset(&out, 0, sizeof out);
+	PmDiskList list;
+	PmPlan plan;
+	PmOperation op;
+	PmFreeRegion regs[8];
+	uint64_t img_bytes = 256ULL << 20;
+	uint64_t part_bytes = 192ULL << 20;
+	uint64_t shrink_bytes = 32ULL << 20;
+	uint64_t grow_bytes = 96ULL << 20;
+	uint64_t min_lba = 0, max_lba = 0;
+	int can_shrink = 0, can_grow = 0;
+	size_t nreg;
+	int r, fd;
+
+	if (mkdtemp(tmpl) == NULL) {
+		check(0, "mkdtemp offline test");
+		return;
+	}
+	snprintf(imgpath, sizeof imgpath, "%s/disk.img", tmpl);
+	snprintf(refpath, sizeof refpath, "%s/ref.img", tmpl);
+	snprintf(badimg, sizeof badimg, "%s/bad.img", tmpl);
+
+	check(create_gpt_image_ss(imgpath, img_bytes, ss, &disk, err, sizeof err) == 0,
+	    "create GPT image for offline BSD shrink");
+
+	/* Create 192 MiB partition */
+	pm_plan_init(&plan);
+	memset(&op, 0, sizeof op);
+	op.kind = PM_OP_CREATE;
+	op.level = PM_KIND_GPT;
+	op.start_lba = (1ULL << 20) / ss;
+	op.size_lba = part_bytes / ss;
+	snprintf(op.type, sizeof op.type, "%s", ptype);
+	check(pm_plan_add(&plan, &op, err, sizeof err) == 0, "plan create BSD partition");
+	check(pm_plan_execute_image(imgpath, &disk, &plan, &out, err, sizeof err) == 0,
+	    "execute create BSD partition");
+	pm_disk_free(&disk);
+	disk = out;
+
+	/* Format standalone ref image with newfs + populate via seed_bsd_ufs + copy into GPT */
+	fd = open(refpath, O_RDWR | O_CREAT | O_TRUNC, 0600);
+	if (fd >= 0) close(fd);
+	snprintf(ssbuf, sizeof ssbuf, "%u", ss);
+	snprintf(szbuf, sizeof szbuf, "%llu", (unsigned long long)part_bytes);
+	{
+		char *mk[] = {
+			(char *)(strcasecmp(fs, "ffsv2") == 0 ? "bin/newfs_netbsd" : "bin/newfs_freebsd"),
+			(char *)(strcasecmp(fs, "ufs1") == 0 ? "1" : "2"),
+			ssbuf, refpath, szbuf, NULL
+		};
+		check(run_cmd(mk) == 0, "newfs ref BSD partition");
+	}
+	{
+		char *sd[] = { (char *)"build/seed_bsd_ufs", (char *)fs, refpath, (char *)"0", NULL };
+		check(run_cmd(sd) == 0, "seed rich BSD partition fixture");
+	}
+	check(run_fsck_at(fs, refpath, 0) == 0, "seeded source passes independent fsck");
+	check(copy_file_at(refpath, imgpath, disk.parts[0].start) == 0,
+	    "write populated BSD partition into GPT image");
+
+	/* Reload GPT image and confirm detection */
+	pm_disk_free(&disk);
+	pm_disklist_init(&list);
+	check(pm_image_load(imgpath, &list, err, sizeof err) == 0 && list.count == 1,
+	    "reload populated BSD GPT image");
+	disk = list.disks[0];
+	snprintf(label, sizeof label, "%s %uB detected confirmed & shrinkable", fs, ss);
+	pm_partition_resize_limits(&disk, &disk.parts[0], &min_lba, &max_lba,
+	    &can_shrink, &can_grow, NULL, 0);
+	check(disk.part_count == 1 && strcasecmp(disk.parts[0].fs, fs) == 0 &&
+	    disk.parts[0].fs_confirmed && can_shrink == 1 && can_grow == 1, label);
+
+	check(sha256_file(imgpath, hash_before) == 0, "SHA-256 disk image before negative tests");
+
+	/* Negative 1: corrupted / dirty / unsupported feature FS rejected, image intact */
+	{
+		const char *badmodes[3];
+		size_t bm;
+		if (strcasecmp(fs, "ffsv2") == 0) {
+			badmodes[0] = "dirty"; badmodes[1] = "snap"; badmodes[2] = "wapbl";
+		} else {
+			badmodes[0] = "dirty"; badmodes[1] = "snap"; badmodes[2] = "suj";
+		}
+		for (bm = 0; bm < 3; bm++) {
+			char *cp[] = { (char *)"/bin/cp", imgpath, badimg, NULL };
+			char bhash1[65], bhash2[65];
+			snprintf(ofsbuf, sizeof ofsbuf, "%llu", (unsigned long long)disk.parts[0].start);
+			check(run_cmd(cp) == 0, "copy bad test image");
+			{
+				char *co[] = { (char *)"build/seed_bsd_ufs", (char *)"--corrupt",
+					(char *)fs, badimg, ofsbuf, (char *)badmodes[bm], NULL };
+				check(run_cmd(co) == 0, "inject fault into test image");
+			}
+			check(sha256_file(badimg, bhash1) == 0, "hash bad image before shrink");
+			pm_plan_init(&plan);
+			memset(&op, 0, sizeof op);
+			op.kind = PM_OP_RESIZE;
+			snprintf(op.target_id, sizeof op.target_id, "%s", disk.parts[0].id);
+			op.size_lba = shrink_bytes / ss;
+			pm_plan_add(&plan, &op, err, sizeof err);
+			r = pm_plan_execute_image(badimg, &disk, &plan, &out, err, sizeof err);
+			check(r != 0, "reject unsafe/dirty/snapshot/journaled BSD FS");
+			check(sha256_file(badimg, bhash2) == 0 && strcmp(bhash1, bhash2) == 0,
+			    "rejected bad image remains byte-for-byte untouched");
+			unlink(badimg);
+		}
+	}
+
+	/* Negative 2: unwritable/missing workspace dir rejected, source intact */
+	pm_plan_init(&plan);
+	memset(&op, 0, sizeof op);
+	op.kind = PM_OP_RESIZE;
+	snprintf(op.target_id, sizeof op.target_id, "%s", disk.parts[0].id);
+	op.size_lba = shrink_bytes / ss;
+	snprintf(op.backup_dir, sizeof op.backup_dir, "/nonexistent_openparted_dir_999");
+	pm_plan_add(&plan, &op, err, sizeof err);
+	r = pm_plan_execute_image(imgpath, &disk, &plan, &out, err, sizeof err);
+	check(r != 0, "reject invalid workspace directory");
+	check(sha256_file(imgpath, hash_after) == 0 && strcmp(hash_before, hash_after) == 0,
+	    "source image byte-for-byte untouched after workspace error");
+
+	/* Negative 3: mid-operation SIGKILL interruption leaves original image intact */
+	{
+		pid_t cpid = fork();
+		if (cpid == 0) {
+			PmDisk cout;
+			pm_plan_init(&plan);
+			memset(&op, 0, sizeof op);
+			op.kind = PM_OP_RESIZE;
+			snprintf(op.target_id, sizeof op.target_id, "%s", disk.parts[0].id);
+			op.size_lba = shrink_bytes / ss;
+			pm_plan_add(&plan, &op, err, sizeof err);
+			(void)pm_plan_execute_image(imgpath, &disk, &plan, &cout, err, sizeof err);
+			_exit(0);
+		}
+		if (cpid > 0) {
+			int st = 0;
+			usleep(30000);
+			(void)kill(cpid, SIGKILL);
+			(void)waitpid(cpid, &st, 0);
+			/* Clean any leftover .pmtmp.<cpid> */
+			snprintf(badimg, sizeof badimg, "%s.pmtmp.%ld", imgpath, (long)cpid);
+			unlink(badimg);
+		}
+		check(sha256_file(imgpath, hash_after) == 0 && strcmp(hash_before, hash_after) == 0,
+		    "source image byte-for-byte intact after mid-APPLY SIGKILL");
+	}
+
+	/* Positive: SHRINK 192 MiB -> 32 MiB via single RESIZE + APPLY */
+	pm_plan_init(&plan);
+	memset(&op, 0, sizeof op);
+	op.kind = PM_OP_RESIZE;
+	snprintf(op.target_id, sizeof op.target_id, "%s", disk.parts[0].id);
+	op.size_lba = shrink_bytes / ss;
+	check(pm_plan_add(&plan, &op, err, sizeof err) == 0, "plan offline BSD shrink");
+	recorded_stage_count = 0;
+	pm_format_set_progress(record_progress, NULL);
+	r = pm_plan_execute_image(imgpath, &disk, &plan, &out, err, sizeof err);
+	pm_format_set_progress(NULL, NULL);
+	if (r != 0)
+		printf("  offline shrink err: %s\n", err);
+	snprintf(label, sizeof label, "%s %uB SHRINK 192M->32M OK", fs, ss);
+	check(r == 0, label);
+	if (r == 0) {
+		int s1 = 0, s2 = 0, s3 = 0, s4 = 0, s5 = 0, s6 = 0;
+		size_t si;
+		for (si = 0; si < recorded_stage_count; si++) {
+			if (recorded_stages[si] == PM_SHRINK_CHECK) s1 = 1;
+			if (recorded_stages[si] == PM_SHRINK_RELOC && s1) s2 = 1;
+			if (recorded_stages[si] == PM_SHRINK_VERIFY && s2) s3 = 1;
+			if (recorded_stages[si] == PM_SHRINK_WRITE && s3) s4 = 1;
+			if (recorded_stages[si] == PM_SHRINK_BOUNDS && s4) s5 = 1;
+			if (recorded_stages[si] == PM_SHRINK_RELOAD && s5) s6 = 1;
+		}
+		check(s1 && s2 && s3 && s4 && s5 && s6,
+		    "all 6 offline SHRINK progress stages emitted in exact order");
+		pm_disk_free(&disk);
+		disk = out;
+		check(disk.part_count == 1 && disk.parts[0].size == shrink_bytes &&
+		    strcasecmp(disk.parts[0].fs, fs) == 0 && disk.parts[0].fs_confirmed,
+		    "reloaded shrunk BSD partition matches new size and confirmed FS");
+
+		nreg = pm_disk_free_regions(&disk, regs, 8, err, sizeof err);
+		check(nreg >= 1 && regs[nreg - 1].size_bytes >= (part_bytes - shrink_bytes),
+		    "recovered free space visible after shrunk BSD partition");
+
+		/* Independent upstream fsck directly at partition offset */
+		check(run_fsck_at(fs, imgpath, disk.parts[0].start) == 0,
+		    "independent upstream fsck PASS on shrunk partition");
+		/* Independent SHA-256 + metadata + hardlinks + extattrs/ACLs verification */
+		check(run_verify_against(fs, refpath, part_bytes, imgpath,
+		    disk.parts[0].start, shrink_bytes) == 0,
+		    "independent SHA-256 + metadata + extattr/ACL verification PASS after shrink");
+
+		/* Follow-up GROW 32 MiB -> 96 MiB after SHRINK */
+		pm_plan_init(&plan);
+		memset(&op, 0, sizeof op);
+		op.kind = PM_OP_RESIZE;
+		snprintf(op.target_id, sizeof op.target_id, "%s", disk.parts[0].id);
+		op.size_lba = grow_bytes / ss;
+		op.grow_fs = 1;
+		pm_plan_add(&plan, &op, err, sizeof err);
+		r = pm_plan_execute_image(imgpath, &disk, &plan, &out, err, sizeof err);
+		if (r != 0)
+			printf("  grow-after-shrink err: %s\n", err);
+		snprintf(label, sizeof label, "%s %uB GROW 32M->96M after shrink OK", fs, ss);
+		check(r == 0 && out.parts[0].size == grow_bytes &&
+		    strcasecmp(out.parts[0].fs, fs) == 0, label);
+		if (r == 0) {
+			pm_disk_free(&disk);
+			disk = out;
+			check(run_fsck_at(fs, imgpath, disk.parts[0].start) == 0,
+			    "independent upstream fsck PASS after GROW-after-SHRINK");
+			check(run_verify_against(fs, refpath, part_bytes, imgpath,
+			    disk.parts[0].start, grow_bytes) == 0,
+			    "SHA-256 + metadata + extattr/ACL verification PASS after GROW-after-SHRINK");
+		}
+	}
+
+	pm_disk_free(&disk);
+	{
+		char *rm[] = { (char *)"/bin/rm", (char *)"-rf", tmpl, NULL };
+		(void)run_cmd(rm);
+	}
+}
+
+static void
+large_sparse_offline_shrink_test(const char *fs, const char *ptype)
+{
+	/* Large multi-CG test: 128 GiB sparse GPT (4096 B sectors), 3 GiB -> 1 GiB SHRINK */
+	char tmpl[] = "/tmp/pm_bsd_lg_XXXXXX";
+	char imgpath[256], err[512], label[160], ofsbuf[32];
+	PmDisk disk, out;
+	memset(&out, 0, sizeof out);
+	PmDiskList list;
+	PmPlan plan;
+	PmOperation op;
+	PmFreeRegion regs[8];
+	uint32_t ss = 4096;
+	uint64_t img_bytes = 4ULL << 30;
+	uint64_t part_bytes = 3ULL << 30;
+	uint64_t shrink_bytes = 1ULL << 30;
+	int r;
+
+	if (mkdtemp(tmpl) == NULL) {
+		check(0, "mkdtemp large sparse test");
+		return;
+	}
+	snprintf(imgpath, sizeof imgpath, "%s/disk4g.img", tmpl);
+
+	check(create_gpt_image_ss(imgpath, img_bytes, ss, &disk, err, sizeof err) == 0,
+	    "create 4 GiB multi-CG sparse GPT image (4096B)");
+
+	pm_plan_init(&plan);
+	memset(&op, 0, sizeof op);
+	op.kind = PM_OP_CREATE;
+	op.level = PM_KIND_GPT;
+	op.start_lba = (1ULL << 20) / ss;
+	op.size_lba = part_bytes / ss;
+	snprintf(op.type, sizeof op.type, "%s", ptype);
+	r = (pm_plan_add(&plan, &op, err, sizeof err) == 0 &&
+	    pm_plan_execute_image(imgpath, &disk, &plan, &out, err, sizeof err) == 0) ? 0 : -1;
+	if (r != 0) printf("  create 3G err: %s\n", err);
+	check(r == 0, "create 3 GiB GPT partition");
+	if (r != 0) goto done;
+	pm_disk_free(&disk);
+	disk = out;
+
+	pm_plan_init(&plan);
+	memset(&op, 0, sizeof op);
+	op.kind = PM_OP_FORMAT;
+	snprintf(op.target_id, sizeof op.target_id, "%s", disk.parts[0].id);
+	snprintf(op.fs, sizeof op.fs, "%s", fs);
+	r = (pm_plan_add(&plan, &op, err, sizeof err) == 0 &&
+	    pm_plan_execute_image(imgpath, &disk, &plan, &out, err, sizeof err) == 0) ? 0 : -1;
+	if (r != 0) printf("  format 3G err: %s\n", err);
+	check(r == 0, "FORMAT 3 GiB BSD partition");
+	if (r != 0) goto done;
+	pm_disk_free(&disk);
+	disk = out;
+
+	/* Seed files directly in the LAST CG (~3 GiB offset!) */
+	snprintf(ofsbuf, sizeof ofsbuf, "%llu", (unsigned long long)disk.parts[0].start);
+	{
+		char *sd[] = { (char *)"build/seed_bsd_ufs", (char *)fs, imgpath, ofsbuf, NULL };
+		check(run_cmd(sd) == 0, "seed files in last CG of 3 GiB partition");
+	}
+	check(run_fsck_at(fs, imgpath, disk.parts[0].start) == 0,
+	    "3 GiB seeded source passes independent fsck");
+
+	pm_disk_free(&disk);
+	pm_disklist_init(&list);
+	check(pm_image_load(imgpath, &list, err, sizeof err) == 0 && list.count == 1,
+	    "reload 3 GiB GPT image");
+	disk = list.disks[0];
+
+	/* Shrink 3 GiB -> 1 GiB via single RESIZE + APPLY */
+	pm_plan_init(&plan);
+	memset(&op, 0, sizeof op);
+	op.kind = PM_OP_RESIZE;
+	snprintf(op.target_id, sizeof op.target_id, "%s", disk.parts[0].id);
+	op.size_lba = shrink_bytes / ss;
+	pm_plan_add(&plan, &op, err, sizeof err);
+	r = pm_plan_execute_image(imgpath, &disk, &plan, &out, err, sizeof err);
+	if (r != 0)
+		printf("  3G shrink err: %s\n", err);
+	snprintf(label, sizeof label, "%s 3 GiB -> 1 GiB SHRINK OK", fs);
+	check(r == 0, label);
+	if (r == 0) {
+		size_t nreg;
+		pm_disk_free(&disk);
+		disk = out;
+		check(disk.part_count == 1 && disk.parts[0].size == shrink_bytes &&
+		    strcasecmp(disk.parts[0].fs, fs) == 0 && disk.parts[0].fs_confirmed,
+		    "3 GiB shrunk partition reloaded as 1 GiB confirmed FS");
+		nreg = pm_disk_free_regions(&disk, regs, 8, err, sizeof err);
+		check(nreg >= 1 && regs[nreg - 1].size_bytes >= (part_bytes - shrink_bytes),
+		    "2 GiB recovered free space visible after 3G->1G shrink");
+		check(run_fsck_at(fs, imgpath, disk.parts[0].start) == 0,
+		    "independent upstream fsck PASS on 3G->1G shrunk partition");
+	}
+
+done:
+	pm_disk_free(&disk);
+	{
+		char *rm[] = { (char *)"/bin/rm", (char *)"-rf", tmpl, NULL };
+		(void)run_cmd(rm);
+	}
+}
+
 int
 main(void)
 {
@@ -520,6 +914,9 @@ main(void)
 	capability_and_rejection_tests();
 	e2e_shrink_and_errors_test(512);
 	e2e_shrink_and_errors_test(4096);
+	e2e_offline_bsd_shrink_test("ffsv2", "NetBSD FFS", 512);
+	e2e_offline_bsd_shrink_test("ffsv2", "NetBSD FFS", 4096);
+	large_sparse_offline_shrink_test("ffsv2", "NetBSD FFS");
 	if (failures != 0) {
 		printf("TEST_BSD_SHRINK FAIL (%d failures)\n", failures);
 		return 1;

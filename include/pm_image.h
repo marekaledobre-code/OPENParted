@@ -10,7 +10,7 @@ enum pm_format_stage {
 	PM_FMT_CLONE, PM_FMT_CREATE, PM_FMT_WRITE, PM_FMT_SYNC,
 	PM_FMT_VERIFY, PM_FMT_RELOAD,
 	PM_SHRINK_CHECK, PM_SHRINK_RELOC, PM_SHRINK_VERIFY,
-	PM_SHRINK_BOUNDS, PM_SHRINK_RELOAD
+	PM_SHRINK_WRITE, PM_SHRINK_BOUNDS, PM_SHRINK_RELOAD
 };
 typedef void (*PmFormatProgress)(unsigned, unsigned, void *);
 void pm_format_set_progress(PmFormatProgress, void *);
@@ -124,6 +124,12 @@ int pm_external_grow_guarded(const char *path, const char *fs, uint64_t new_byte
     void *data, char *err, size_t errlen);
 int pm_ffsv1_shrink_guarded(const char *path, uint64_t old_bytes,
     uint64_t new_bytes, uint32_t ss, int image_backend,
+    int (*guard)(void *, char *, size_t), void *data, char *err,
+    size_t errlen);
+int pm_bsd_migrate_shrink_guarded(const char *src_path, uint64_t part_ofs,
+    uint64_t old_bytes, uint64_t new_bytes, const char *fs, uint32_t ss,
+    int image_backend, const char *dst_path, uint64_t dst_ofs,
+    const char *work_dir, char *recovery_out, size_t recovery_len,
     int (*guard)(void *, char *, size_t), void *data, char *err,
     size_t errlen);
 int pm_fat_resize_guarded(const char *path, uint64_t new_bytes,

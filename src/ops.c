@@ -51,7 +51,8 @@ fs_can_shrink(const char *fs, int image_backend)
 		return 1;
 	if (strcasecmp(fs, "ffs") == 0 && pm_ffs_shrink_available())
 		return 1;
-	if (pm_fs_can_shrink_native(fs, image_backend))
+	if (pm_fs_can_shrink_native(fs, image_backend) ||
+	    pm_fs_can_shrink_offline(fs, image_backend))
 		return 1;
 	if (strcasecmp(fs, "unused") == 0 || strcasecmp(fs, "none") == 0 ||
 	    strcasecmp(fs, "swap") == 0)
@@ -1053,7 +1054,8 @@ pm_op_apply_model(PmDisk *disk, const PmOperation *op, char *err,
 					return -1;
 				}
 			}
-			if (pm_fs_can_shrink_native(p->fs, disk->image_backed)) {
+			if (pm_fs_can_shrink_native(p->fs, disk->image_backed) ||
+			    pm_fs_can_shrink_offline(p->fs, disk->image_backed)) {
 				if (!p->fs_confirmed) {
 					snprintf(err, errlen,
 					    "Zmniejszanie %s wymaga potwierdzonej sygnatury systemu plików",
@@ -1689,6 +1691,16 @@ pm_plan_validate(const PmDisk *disk, const PmPlan *plan,
 					return -1;
 				}
 			}
+			if (rp != NULL && op->size_lba < pm_partition_size_lba(rp) &&
+			    pm_fs_can_shrink_offline(rp->fs, caps->image_backend)) {
+				if (plan->count != 1 || !rp->fs_confirmed) {
+					snprintf(err, errlen,
+					    "SHRINK %s wymaga osobnego APPLY, potwierdzonego FS i narzędzi migracji offline",
+					    rp->fs);
+					pm_disk_free(&sim);
+					return -1;
+				}
+			}
 			if (rp != NULL && strcasecmp(rp->fs, "ffs") == 0 &&
 			    op->size_lba < pm_partition_size_lba(rp)) {
 				if (caps->image_backend || !caps->device_backend ||
@@ -1856,9 +1868,10 @@ pm_plan_validate(const PmDisk *disk, const PmPlan *plan,
 
 static int
 copy_file(const char *src, const char *dst, uint64_t size,
-    PmDisk *disk, const PmPlan *plan, char *err, size_t errlen)
+    PmDisk *disk, const PmPlan *plan, uint64_t skip_off, uint64_t skip_len,
+    char *err, size_t errlen)
 {
-	char buf[65536];
+	static char buf[1024 * 1024];
 	int in, out;
 	uint64_t pos = 0, limit = 0;
 	size_t i;
@@ -1896,6 +1909,15 @@ copy_file(const char *src, const char *dst, uint64_t size,
 
 		if (pos == limit) {
 			limit = size;
+			if (skip_len > 0 && skip_off <= size && skip_len <= size - skip_off) {
+				if (pos == skip_off) {
+					pos += skip_len;
+					limit = pos;
+					continue;
+				}
+				if (skip_off > pos && skip_off < limit)
+					limit = skip_off;
+			}
 			for (i = 0; skip && i < plan->count; i++) {
 				PmPartition *p;
 
@@ -1921,19 +1943,37 @@ copy_file(const char *src, const char *dst, uint64_t size,
 				errno = EIO;
 			goto fail;
 		}
-		while (done < n) {
-			ssize_t w = pwrite(out, buf + done, (size_t)(n - done),
-			    pos + done);
-
-			if (w <= 0) {
-				snprintf(err, errlen, "Zapis kopii: %s",
-				    strerror(errno));
-				close(in);
-				close(out);
-				unlink(dst);
-				return -1;
+		{
+			const uint64_t *zw = (const uint64_t *)(const void *)buf;
+			size_t zwn = (size_t)n / sizeof(uint64_t), zi;
+			const unsigned char *zp = (const unsigned char *)buf;
+			int nz = 0;
+			for (zi = 0; zi < zwn; zi++) {
+				if (zw[zi] != 0) {
+					nz = 1;
+					break;
+				}
 			}
-			done += w;
+			for (zi = zwn * sizeof(uint64_t); !nz && zi < (size_t)n; zi++) {
+				if (zp[zi] != 0) {
+					nz = 1;
+					break;
+				}
+			}
+			while (nz && done < n) {
+				ssize_t w = pwrite(out, buf + done, (size_t)(n - done),
+				    pos + done);
+
+				if (w <= 0) {
+					snprintf(err, errlen, "Zapis kopii: %s",
+					    strerror(errno));
+					close(in);
+					close(out);
+					unlink(dst);
+					return -1;
+				}
+				done += w;
+			}
 		}
 		pos += n;
 		if (skip && percent < (unsigned)(9.0 * pos / size)) {
@@ -2096,10 +2136,24 @@ pm_plan_execute_image(const char *path, const PmDisk *disk,
 		pm_disk_free(&final);
 		return -1;
 	}
-	(void)unlink(tmppath);
-	if (copy_file(path, tmppath, lst.st_size, &final, plan, err, errlen) != 0) {
-		pm_disk_free(&final);
-		return -1;
+	{
+		uint64_t skip_off = 0, skip_len = 0;
+		if (plan->count == 1 && plan->ops[0].kind == PM_OP_RESIZE) {
+			PmPartition *so = NULL, *sn = NULL;
+			(void)find_part((PmDisk *)disk, plan->ops[0].target_id, &so, NULL);
+			(void)find_part(&final, plan->ops[0].target_id, &sn, NULL);
+			if (so != NULL && sn != NULL && sn->size < so->size &&
+			    pm_fs_can_shrink_offline(so->fs, 1)) {
+				skip_off = so->start;
+				skip_len = so->size;
+			}
+		}
+		(void)unlink(tmppath);
+		if (copy_file(path, tmppath, lst.st_size, &final, plan,
+		    skip_off, skip_len, err, errlen) != 0) {
+			pm_disk_free(&final);
+			return -1;
+		}
 	}
 	if (pm_plan_has_data_move(plan) || pm_plan_has_left_resize(disk, plan)) {
 		int left_resize = pm_plan_has_left_resize(disk, plan);
@@ -2151,7 +2205,8 @@ pm_plan_execute_image(const char *path, const PmDisk *disk,
 			int fat_fs = pm_fs_is_fat(old->fs) && (strcasecmp(old->fs, "FAT12") != 0 || ro->grow_fs);
 			int ext_grow = ro->grow_fs && pm_fs_can_grow(old->fs, 1);
 			int native_shrink = (newp->size < old->size) && pm_fs_can_shrink_native(old->fs, 1);
-			int fs_resizable = ext || ntfs_fs || fat_fs || ext_grow || native_shrink;
+			int offline_shrink = (newp->size < old->size) && pm_fs_can_shrink_offline(old->fs, 1);
+			int fs_resizable = ext || ntfs_fs || fat_fs || ext_grow || native_shrink || offline_shrink;
 
 			if (moved_left) {
 				if (!fs_resizable || !ro->grow_fs) {
@@ -2180,9 +2235,18 @@ pm_plan_execute_image(const char *path, const PmDisk *disk,
 				}
 				close(fd);
 			}
-			if (native_shrink)
+			if (native_shrink || offline_shrink)
 				native_shrunk = 1;
-			if (fs_resizable && (shrink || ro->grow_fs) &&
+			if (offline_shrink) {
+				uint32_t ss = old->sector_size != 0 ? old->sector_size : 512;
+				if (pm_bsd_migrate_shrink_guarded(path, old->start, old->size,
+				    newp->size, old->fs, ss, 1, tmppath, old->start,
+				    ro->backup_dir, NULL, 0, NULL, NULL, err, errlen) != 0) {
+					unlink(tmppath);
+					pm_disk_free(&final);
+					return -1;
+				}
+			} else if (fs_resizable && (shrink || ro->grow_fs) &&
 			    pm_image_resize_partition(tmppath, &srcp, newp->size, err, errlen) != 0) {
 				if (moved_left) {
 					char detail[384];
@@ -3084,12 +3148,13 @@ pm_partition_resize_min_lba(const PmDisk *disk, const PmPartition *part)
 		if (need > unit)
 			unit = need;
 	}
-	if (part != NULL && strcasecmp(part->fs, "ffsv1") == 0) {
+	if (part != NULL && (strcasecmp(part->fs, "ffsv1") == 0 ||
+	    pm_fs_can_shrink_offline(part->fs, disk != NULL && disk->image_backed))) {
 		uint64_t ss = part->sector_size != 0 ? part->sector_size :
 		    (disk != NULL && disk->sector_size != 0 ? disk->sector_size : 512);
-		uint64_t min_ffsv1 = (8ULL * 1024 * 1024) / ss;
-		if (unit < min_ffsv1)
-			unit = min_ffsv1;
+		uint64_t min_bsd = (8ULL * 1024 * 1024) / ss;
+		if (unit < min_bsd)
+			unit = min_bsd;
 	}
 	if (current != 0 && unit > current)
 		unit = current;
@@ -3261,6 +3326,7 @@ pm_partition_resize_limits(const PmDisk *disk, const PmPartition *part,
 	    (!ext || part->ext_resize_ready) &&
 	    (!ntfs || part->fs_confirmed) &&
 	    (strcasecmp(part->fs, "ffsv1") != 0 || part->fs_confirmed) &&
+	    (!pm_fs_can_shrink_offline(part->fs, disk->image_backed) || part->fs_confirmed) &&
 	    (!ffs || (!disk->image_backed && part->kind == PM_KIND_LABEL &&
 	    part->fs_confirmed && pm_ffs_shrink_available())) &&
 	    (part->child_count == 0 || pm_is_mbr_extended(part)) &&

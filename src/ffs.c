@@ -31,9 +31,11 @@ pm_ffs_version_fd(int fd, PmPartition *part)
 		    pread(fd, buf, sizeof buf, (off_t)(part->start + offsets[i])) != sizeof buf)
 			continue;
 		memcpy(&sb, buf, sizeof sb);
-		if (sb.fs_magic != FS_UFS1_MAGIC && sb.fs_magic != FS_UFS2_MAGIC)
+		if (sb.fs_magic != FS_UFS1_MAGIC && sb.fs_magic != FS_UFS2_MAGIC &&
+		    (uint32_t)sb.fs_magic != 0x19012038U)
 			continue;
-		if (sb.fs_magic == FS_UFS2_MAGIC && sb.fs_sblockloc != (int64_t)offsets[i])
+		if ((sb.fs_magic == FS_UFS2_MAGIC || (uint32_t)sb.fs_magic == 0x19012038U) &&
+		    sb.fs_sblockloc != (int64_t)offsets[i])
 			continue;
 		if (sb.fs_fsize < 512 || sb.fs_fsize > 65536 ||
 		    (sb.fs_fsize & (sb.fs_fsize - 1)) != 0 ||

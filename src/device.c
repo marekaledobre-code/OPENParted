@@ -2352,6 +2352,25 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 				if (!bad)
 					pm_format_progress(PM_SHRINK_BOUNDS, 88);
 			}
+		} else if (pm_fs_can_shrink_offline(old->fs, 0)) {
+			char recovery[PATH_MAX];
+			recovery[0] = '\0';
+			if (check_shrink_target(&current, dp.device, raw, old,
+			    actual, old->fs, partpath, sizeof partpath, err,
+			    errlen) != 0) {
+				bad = 1;
+			} else {
+				uint32_t ss = old->sector_size != 0 ? old->sector_size : 512;
+				mount_guard.disk = &current; mount_guard.part = old;
+				bad = pm_bsd_migrate_shrink_guarded(partpath, 0, old->size,
+				    np->size, old->fs, ss, 0, partpath, 0, ro->backup_dir,
+				    recovery, sizeof recovery, fs_mount_guard, &mount_guard,
+				    err, errlen) != 0;
+				if (!bad || recovery[0] != '\0')
+					apply_partial = 1;
+				if (!bad)
+					pm_format_progress(PM_SHRINK_BOUNDS, 90);
+			}
 		} else if (strcasecmp(old->fs, "ffs") == 0 && old->kind == PM_KIND_LABEL) {
 			uint64_t ffs_used = 0, need_bytes = 0, need_tmp = 0, avail_b = 0;
 			struct stat dst;
