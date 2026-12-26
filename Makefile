@@ -374,3 +374,13 @@ resize-left-test: tests/test_resize_left
 test: resize-left-test
 
 .PHONY: resize-left-test
+
+tests/test_bsd_shrink: tests/test_bsd_shrink.c build/model.o build/image.o build/ops.o build/identity.o build/ffs.o build/pm_types.o $(HEADERS)
+	$(CC) $(ALL_CFLAGS) tests/test_bsd_shrink.c build/model.o build/image.o build/ops.o build/identity.o build/ffs.o build/pm_types.o -o tests/test_bsd_shrink
+
+bsd-shrink-test: tests/test_bsd_shrink
+	./tests/test_bsd_shrink
+
+test: bsd-shrink-test
+
+.PHONY: bsd-shrink-test

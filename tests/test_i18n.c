@@ -48,6 +48,16 @@ main(void)
 	}
 	if (strcmp(message, "The tool ended with an error: EIO") != 0)
 		return 10;
+	{
+		char *s1 = pm_tr_message("SHRINK ffsv1: brak miejsca na dane po zmniejszeniu (zajęte 100 B, pojemność celu 50 B)");
+		char *s2 = pm_tr_message("FFSv1: uszkodzony nagłówek grupy cylindrów 2");
+		const char *s3 = pm_tr("Relokacja danych i zmniejszanie systemu plików");
+		int ok = strcmp(s1, "SHRINK ffsv1: insufficient space for data after shrink (used 100 B, target capacity 50 B)") == 0 &&
+		    strcmp(s2, "FFSv1: corrupted cylinder group 2 header") == 0 &&
+		    strcmp(s3, "Data relocation and shrinking filesystem") == 0;
+		g_free(s1); g_free(s2);
+		if (!ok) { g_free(message); return 18; }
+	}
 	g_free(message);
 	message = pm_tr_message("Partycja sd0a jest zamontowana (/). Odmontuj ją przed growfs.");
 	if (strcmp(message, "The sd0a partition is mounted (/). Unmount it before growfs.") != 0)

@@ -482,6 +482,22 @@ pm_fs_can_grow(const char *id, int image_backend)
 	return pm_grow_tool_path(id, image_backend) != NULL;
 }
 
+const char *
+pm_shrink_tool_path(const char *id, int image_backend)
+{
+	/* Only NetBSD FFSv1 supports native in-place shrink via resize_netbsd.
+	 * FFSv2, FreeBSD UFS1/UFS2 and OpenBSD FFS do not have native shrink. */
+	if (id == NULL || strcasecmp(id, "ffsv1") != 0)
+		return NULL;
+	return pm_grow_tool_path(id, image_backend);
+}
+
+int
+pm_fs_can_shrink_native(const char *id, int image_backend)
+{
+	return pm_shrink_tool_path(id, image_backend) != NULL;
+}
+
 int
 pm_fs_available(const char *id, int image_backend)
 {

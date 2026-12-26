@@ -3544,6 +3544,14 @@ resize_dry_run(PmApp *app)
 			    "Weryfikacja tablicy alokacji klastrów FAT i aktualizacja BPB/FSInfo (%s → %llu B).\n",
 			    path, (unsigned long long)(op->size_lba * ss));
 			if (shrink) ui_string_append(text, "Dopiero potem zmniejszenie granic partycji.\n");
+		} else if (shrink && strcasecmp(p->fs, "ffsv1") == 0) {
+			const char *tool = pm_shrink_tool_path(p->fs, app->mode == PM_MODE_IMAGE);
+			if (tool != NULL)
+				g_string_append_printf(text,
+				    "Kontrola integralności i miejsca → %s -y -s %llu %s → weryfikacja FS → zmniejszenie granic partycji.\n",
+				    tool, (unsigned long long)op->size_lba, path);
+			else
+				ui_string_append(text, "Brak zaufanego narzędzia SHRINK dla ffsv1.\n");
 		} else if (op->grow_fs &&
 		    (strcasecmp(p->fs, "ufs1") == 0 || strcasecmp(p->fs, "ufs2") == 0 ||
 		    strcasecmp(p->fs, "ffsv1") == 0 || strcasecmp(p->fs, "ffsv2") == 0)) {
@@ -5088,6 +5096,10 @@ resize_spin_changed(GtkSpinButton *spin, gpointer data)
 		    "NTFS: weryfikacja ntfsresize -n, zmiana rozmiaru ntfsresize "
 		    "oraz niezależna weryfikacja sektora rozruchowego NTFS.\n"
 		    "Przy zmniejszaniu najpierw zmniejszany jest system plików.");
+	else if (ctx->part != NULL && strcasecmp(ctx->part->fs, "ffsv1") == 0 && n < ctx->current_lba)
+		gtk_label_set_text(GTK_LABEL(ctx->warning),
+		    "FFSv1 (SHRINK): kontrola integralności i miejsca → relokacja danych przez resize_netbsd → "
+		    "weryfikacja integralności i rozmiaru → zmniejszenie granic partycji.");
 	else if (ctx->fat && (n < ctx->current_lba || (growing && ctx->fs_resize)))
 		gtk_label_set_text(GTK_LABEL(ctx->warning),
 		    "FAT16/FAT32: weryfikacja wolnych klastrów w tablicy FAT oraz "
@@ -6619,16 +6631,23 @@ show_format_progress(PmApp *app, unsigned stage, unsigned percent)
 	static const char *names[] = {
 		"Kopiowanie pozostałych danych obrazu", "Tworzenie systemu plików",
 		"Zapis struktur systemu plików", "Synchronizacja zapisu",
-		"Weryfikacja systemu plików", "Ponowny odczyt geometrii"
+		"Weryfikacja systemu plików", "Ponowny odczyt geometrii",
+		"Kontrola integralności i dostępnego miejsca",
+		"Relokacja danych i zmniejszanie systemu plików",
+		"Weryfikacja integralności i rozmiaru systemu plików",
+		"Zmniejszanie granic partycji",
+		"Ponowny odczyt i aktualizacja wolnego miejsca"
 	};
-	char label[128];
+	char label[192];
 
 	if (stage >= G_N_ELEMENTS(names) || percent > 99 || !app->progress_bar)
 		return;
 	app->move_progress_active = TRUE;
 	gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(app->progress_bar),
 	    percent / 100.0);
-	snprintf(label, sizeof label, "FORMAT — %s (%u%%)", names[stage], percent);
+	snprintf(label, sizeof label, "%s — %s (%u%%)",
+	    stage >= PM_SHRINK_CHECK ? "SHRINK" : "FORMAT",
+	    pm_tr(names[stage]), percent);
 	if (app->progress_label)
 		gtk_label_set_text(GTK_LABEL(app->progress_label), label);
 }

@@ -33,7 +33,7 @@
 /* Geometry only. Unknown/unused/none must pass a complete zero scan at
  * execution. ext shrinks require e2fsck/resize2fs before changing the end. */
 static int
-fs_can_shrink(const char *fs)
+fs_can_shrink(const char *fs, int image_backend)
 {
 	if (fs == NULL)
 		return 0;
@@ -50,6 +50,8 @@ fs_can_shrink(const char *fs)
 	    pm_fat_resize_available())
 		return 1;
 	if (strcasecmp(fs, "ffs") == 0 && pm_ffs_shrink_available())
+		return 1;
+	if (pm_fs_can_shrink_native(fs, image_backend))
 		return 1;
 	if (strcasecmp(fs, "unused") == 0 || strcasecmp(fs, "none") == 0 ||
 	    strcasecmp(fs, "swap") == 0)
@@ -1051,7 +1053,22 @@ pm_op_apply_model(PmDisk *disk, const PmOperation *op, char *err,
 					return -1;
 				}
 			}
-			if (!fs_can_shrink(p->fs) ||
+			if (pm_fs_can_shrink_native(p->fs, disk->image_backed)) {
+				if (!p->fs_confirmed) {
+					snprintf(err, errlen,
+					    "Zmniejszanie %s wymaga potwierdzonej sygnatury systemu plików",
+					    p->fs);
+					return -1;
+				}
+				if (op->size_lba * pss < 8ULL * 1024 * 1024 ||
+				    (op->size_lba * pss) % 4096 != 0) {
+					snprintf(err, errlen,
+					    "Zmniejszanie %s wymaga rozmiaru co najmniej 8 MiB (wielokrotność 4 KiB)",
+					    p->fs);
+					return -1;
+				}
+			}
+			if (!fs_can_shrink(p->fs, disk->image_backed) ||
 			    ((strcasecmp(p->fs, "ext2") == 0 || strcasecmp(p->fs, "ext3") == 0 ||
 			    strcasecmp(p->fs, "ext4") == 0) && !p->ext_resize_ready)) {
 				snprintf(err, errlen,
@@ -1662,6 +1679,16 @@ pm_plan_validate(const PmDisk *disk, const PmPlan *plan,
 					return -1;
 				}
 			}
+			if (rp != NULL && op->size_lba < pm_partition_size_lba(rp) &&
+			    strcasecmp(rp->fs, "ffsv1") == 0) {
+				if (plan->count != 1 || !rp->fs_confirmed ||
+				    !pm_fs_can_shrink_native(rp->fs, caps->image_backend)) {
+					snprintf(err, errlen,
+					    "SHRINK ffsv1 wymaga osobnego APPLY, potwierdzonego FS i dostępnego narzędzia resize_netbsd");
+					pm_disk_free(&sim);
+					return -1;
+				}
+			}
 			if (rp != NULL && strcasecmp(rp->fs, "ffs") == 0 &&
 			    op->size_lba < pm_partition_size_lba(rp)) {
 				if (caps->image_backend || !caps->device_backend ||
@@ -2017,7 +2044,7 @@ pm_plan_execute_image(const char *path, const PmDisk *disk,
 	char fsdet[32];
 	size_t i;
 	struct stat lst;
-	int fd, formatted = 0;
+	int fd, formatted = 0, native_shrunk = 0;
 
 	if (path == NULL || disk == NULL || plan == NULL || out == NULL)
 		return -1;
@@ -2123,7 +2150,8 @@ pm_plan_execute_image(const char *path, const PmDisk *disk,
 			int ntfs_fs = strcasecmp(old->fs, "NTFS") == 0;
 			int fat_fs = pm_fs_is_fat(old->fs) && (strcasecmp(old->fs, "FAT12") != 0 || ro->grow_fs);
 			int ext_grow = ro->grow_fs && pm_fs_can_grow(old->fs, 1);
-			int fs_resizable = ext || ntfs_fs || fat_fs || ext_grow;
+			int native_shrink = (newp->size < old->size) && pm_fs_can_shrink_native(old->fs, 1);
+			int fs_resizable = ext || ntfs_fs || fat_fs || ext_grow || native_shrink;
 
 			if (moved_left) {
 				if (!fs_resizable || !ro->grow_fs) {
@@ -2152,6 +2180,8 @@ pm_plan_execute_image(const char *path, const PmDisk *disk,
 				}
 				close(fd);
 			}
+			if (native_shrink)
+				native_shrunk = 1;
 			if (fs_resizable && (shrink || ro->grow_fs) &&
 			    pm_image_resize_partition(tmppath, &srcp, newp->size, err, errlen) != 0) {
 				if (moved_left) {
@@ -2215,6 +2245,8 @@ pm_plan_execute_image(const char *path, const PmDisk *disk,
 	 */
 	if (formatted)
 		pm_format_progress(PM_FMT_SYNC, 94);
+	else if (native_shrunk)
+		pm_format_progress(PM_SHRINK_BOUNDS, 88);
 	if (disk->scheme == PM_SCHEME_GPT && final.scheme == PM_SCHEME_GPT &&
 	    disk->part_count > 0) {
 		int gfd = open(tmppath, O_RDONLY | O_CLOEXEC);
@@ -2238,6 +2270,8 @@ pm_plan_execute_image(const char *path, const PmDisk *disk,
 	 * do momentu, gdy nowa tablica i systemy plików są potwierdzone. */
 	if (formatted)
 		pm_format_progress(PM_FMT_RELOAD, 98);
+	else if (native_shrunk)
+		pm_format_progress(PM_SHRINK_RELOAD, 96);
 	pm_disklist_init(&list);
 	if (pm_image_load(tmppath, &list, err, errlen) != 0 ||
 	    list.count != 1) {
@@ -3050,6 +3084,13 @@ pm_partition_resize_min_lba(const PmDisk *disk, const PmPartition *part)
 		if (need > unit)
 			unit = need;
 	}
+	if (part != NULL && strcasecmp(part->fs, "ffsv1") == 0) {
+		uint64_t ss = part->sector_size != 0 ? part->sector_size :
+		    (disk != NULL && disk->sector_size != 0 ? disk->sector_size : 512);
+		uint64_t min_ffsv1 = (8ULL * 1024 * 1024) / ss;
+		if (unit < min_ffsv1)
+			unit = min_ffsv1;
+	}
 	if (current != 0 && unit > current)
 		unit = current;
 	return unit;
@@ -3216,9 +3257,10 @@ pm_partition_resize_limits(const PmDisk *disk, const PmPartition *part,
 		*min_lba = current;
 	*can_grow = *max_lba > current;
 
-	*can_shrink = fs_can_shrink(part->fs) &&
+	*can_shrink = fs_can_shrink(part->fs, disk->image_backed) &&
 	    (!ext || part->ext_resize_ready) &&
 	    (!ntfs || part->fs_confirmed) &&
+	    (strcasecmp(part->fs, "ffsv1") != 0 || part->fs_confirmed) &&
 	    (!ffs || (!disk->image_backed && part->kind == PM_KIND_LABEL &&
 	    part->fs_confirmed && pm_ffs_shrink_available())) &&
 	    (part->child_count == 0 || pm_is_mbr_extended(part)) &&

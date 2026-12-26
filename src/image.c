@@ -3643,7 +3643,7 @@ pm_image_probe_fs_fd(int fd, const PmPartition *part, char *out,
 		PmPartition measured = *part;
 		int v = pm_ffs_version_fd(fd, &measured);
 
-		if (v > 0 && measured.ffs_size_bytes == part->size) {
+		if (v > 0 && measured.ffs_size_bytes > 0 && measured.ffs_size_bytes <= part->size) {
 			snprintf(out, outlen, "%s%d",
 			    ptype->mbr_type == 0xa5 ? "ufs" : "ffsv", v);
 			return;
@@ -4140,7 +4140,12 @@ pm_image_resize_partition(const char *path, const PmPartition *part,
 	} else if (strcasecmp(part->fs, "exFAT") == 0) {
 		if (pm_exfat_grow_guarded(tmp, 0, new_bytes, NULL, NULL, err, errlen) != 0)
 			goto done;
-	} else if (pm_grow_tool_path(part->fs, 1) != NULL) {
+	} else if (new_bytes < part->size && pm_fs_can_shrink_native(part->fs, 1)) {
+		if (pm_ffsv1_shrink_guarded(tmp, part->size, new_bytes,
+		    part->sector_size ? part->sector_size : 512, 1,
+		    NULL, NULL, err, errlen) != 0)
+			goto done;
+	} else if (new_bytes > part->size && pm_grow_tool_path(part->fs, 1) != NULL) {
 		if (pm_external_grow_guarded(tmp, part->fs, new_bytes,
 		    part->sector_size ? part->sector_size : 512, 1,
 		    NULL, NULL, err, errlen) != 0)
@@ -4149,7 +4154,9 @@ pm_image_resize_partition(const char *path, const PmPartition *part,
 		if (pm_ext_resize_path(tmp, new_bytes, err, errlen) != 0)
 			goto done;
 	}
-	if (copy_temp_to_image(tmp, path, part->start, new_bytes, 1, 0, NULL, 0, err, errlen) != 0)
+	if (copy_temp_to_image(tmp, path, part->start, new_bytes,
+	    !(new_bytes < part->size && pm_fs_can_shrink_native(part->fs, 1)),
+	    0, NULL, 0, err, errlen) != 0)
 		goto done;
 	rc = 0;
  done:
@@ -4960,4 +4967,147 @@ pm_external_grow_guarded(const char *path, const char *fs, uint64_t new_bytes,
 	argv[n++] = (char *)target;
 	argv[n] = NULL;
 	return run_tool(argv, err, errlen);
+}
+
+int
+pm_ffsv1_shrink_guarded(const char *path, uint64_t old_bytes,
+    uint64_t new_bytes, uint32_t ss, int image_backend,
+    int (*guard)(void *, char *, size_t), void *data, char *err, size_t errlen)
+{
+	const char *tool = pm_shrink_tool_path("ffsv1", image_backend);
+	PmFfsv1Info before, after;
+	char sizebuf[32], tool_err[512];
+	char *argv[8];
+	uint64_t new_frags, new_ncg, last_frags, css_frags, target_dsize, target_inodes;
+	struct stat st;
+	int fd, n;
+
+	if (tool == NULL || (!image_backend && !resize_tool_trusted(tool))) {
+		snprintf(err, errlen, "SHRINK ffsv1: brak zaufanego narzędzia resize_netbsd");
+		return -1;
+	}
+	if (ss == 0)
+		ss = 512;
+	if (new_bytes < (8ULL << 20) || new_bytes % 4096 != 0 || new_bytes % ss != 0 ||
+	    new_bytes >= old_bytes) {
+		snprintf(err, errlen, "SHRINK ffsv1: nieprawidłowy docelowy rozmiar (%llu B)",
+		    (unsigned long long)new_bytes);
+		return -1;
+	}
+	if (stat(path, &st) != 0) {
+		snprintf(err, errlen, "SHRINK ffsv1: brak dostępu do %s", path);
+		return -1;
+	}
+	if (guard != NULL && guard(data, err, errlen) != 0)
+		return -1;
+
+	/* Stage 1: integrity and available space check before any writes. */
+	pm_format_progress(PM_SHRINK_CHECK, 10);
+	fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0) {
+		snprintf(err, errlen, "SHRINK ffsv1: open %s: %s", path, strerror(errno));
+		return -1;
+	}
+	if (pm_ffsv1_check_fd(fd, old_bytes, ss, &before, err, errlen) != 0) {
+		close(fd);
+		return -1;
+	}
+	close(fd);
+	if (new_bytes >= before.fs_bytes) {
+		snprintf(err, errlen,
+		    "SHRINK ffsv1: cel (%llu B) nie zmniejsza systemu plików (%llu B)",
+		    (unsigned long long)new_bytes, (unsigned long long)before.fs_bytes);
+		return -1;
+	}
+	new_frags = new_bytes / before.fsize;
+	new_ncg = (new_frags + before.fpg - 1) / before.fpg;
+	last_frags = new_frags - (new_ncg - 1) * before.fpg;
+	if (last_frags < before.dblkno) {
+		new_ncg--;
+		new_frags = new_ncg * before.fpg;
+	}
+	if (new_ncg < 1 || new_frags <= before.dblkno) {
+		snprintf(err, errlen,
+		    "SHRINK ffsv1: cel (%llu B) zbyt mały (brak pełnej grupy cylindrów)",
+		    (unsigned long long)new_bytes);
+		return -1;
+	}
+	css_frags = (new_ncg * 16ULL + before.fsize - 1) / before.fsize;
+	if (new_frags <= new_ncg * (uint64_t)before.dblkno + css_frags) {
+		snprintf(err, errlen,
+		    "SHRINK ffsv1: cel (%llu B) nie mieści metadanych systemu plików",
+		    (unsigned long long)new_bytes);
+		return -1;
+	}
+	target_dsize = new_frags - new_ncg * (uint64_t)before.dblkno - css_frags;
+	if (before.used_frags >= target_dsize) {
+		snprintf(err, errlen,
+		    "SHRINK ffsv1: brak miejsca na dane po zmniejszeniu (zajęte %llu B, pojemność celu %llu B)",
+		    (unsigned long long)(before.used_frags * before.fsize),
+		    (unsigned long long)(target_dsize * before.fsize));
+		return -1;
+	}
+	target_inodes = new_ncg * (uint64_t)before.ipg;
+	if (before.used_inodes >= target_inodes) {
+		snprintf(err, errlen,
+		    "SHRINK ffsv1: brak wolnych i-węzłów po zmniejszeniu (użyte %llu, docelowo %llu)",
+		    (unsigned long long)before.used_inodes,
+		    (unsigned long long)target_inodes);
+		return -1;
+	}
+	snprintf(sizebuf, sizeof sizebuf, "%llu", (unsigned long long)(new_bytes / ss));
+	n = 0;
+	argv[n++] = (char *)tool;
+	argv[n++] = "-c";
+	argv[n++] = "-y";
+	argv[n++] = "-s";
+	argv[n++] = sizebuf;
+	argv[n++] = (char *)path;
+	argv[n] = NULL;
+	if (run_tool(argv, tool_err, sizeof tool_err) != 0) {
+		snprintf(err, errlen, "SHRINK ffsv1: kontrola wstępna nie powiodła się: %s",
+		    tool_err);
+		return -1;
+	}
+
+	/* Stage 2: relocate data/inodes and shrink filesystem. */
+	if (guard != NULL && guard(data, err, errlen) != 0)
+		return -1;
+	pm_format_progress(PM_SHRINK_RELOC, 35);
+	n = 0;
+	argv[n++] = (char *)tool;
+	argv[n++] = "-y";
+	argv[n++] = "-s";
+	argv[n++] = sizebuf;
+	argv[n++] = (char *)path;
+	argv[n] = NULL;
+	if (run_tool(argv, tool_err, sizeof tool_err) != 0) {
+		snprintf(err, errlen, "SHRINK ffsv1: relokacja/zmniejszanie FS nie powiodło się: %s",
+		    tool_err);
+		return -1;
+	}
+
+	/* Stage 3: verify post-shrink integrity and resulting size. */
+	pm_format_progress(PM_SHRINK_VERIFY, 75);
+	fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0) {
+		snprintf(err, errlen, "SHRINK ffsv1: ponowne otwarcie po zmniejszeniu: %s",
+		    strerror(errno));
+		return -1;
+	}
+	if (pm_ffsv1_check_fd(fd, new_bytes, ss, &after, tool_err, sizeof tool_err) != 0) {
+		close(fd);
+		snprintf(err, errlen, "SHRINK ffsv1: weryfikacja integralności po zmniejszeniu nie powiodła się: %s",
+		    tool_err);
+		return -1;
+	}
+	close(fd);
+	if (after.fs_bytes == 0 || after.fs_bytes > new_bytes ||
+	    after.fs_bytes >= before.fs_bytes) {
+		snprintf(err, errlen,
+		    "SHRINK ffsv1: nieprawidłowy rozmiar FS po zmniejszeniu (%llu B, cel %llu B)",
+		    (unsigned long long)after.fs_bytes, (unsigned long long)new_bytes);
+		return -1;
+	}
+	return 0;
 }

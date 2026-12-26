@@ -2293,7 +2293,8 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 		}
 	}
 	/* All shrink work happens before the partition table. Failure after
-	 * resize2fs starts is partial, even if the table is unchanged. */
+	 * resize starts is partial, even if the table is unchanged. */
+	pm_format_set_progress(device_format_progress, NULL);
 	for (i = 0; i < dp.plan.count; i++) {
 		const PmOperation *ro = &dp.plan.ops[i];
 		PmPartition *old = NULL, *np = NULL;
@@ -2336,6 +2337,20 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 				apply_partial = 1;
 				mount_guard.disk = &current; mount_guard.part = old;
 				bad = pm_fat_resize_guarded(partpath, np->size, fs_mount_guard, &mount_guard, err, errlen) != 0;
+			}
+		} else if (strcasecmp(old->fs, "ffsv1") == 0) {
+			if (check_shrink_target(&current, dp.device, raw, old,
+			    actual, "ffsv1", partpath, sizeof partpath, err,
+			    errlen) != 0) {
+				bad = 1;
+			} else {
+				uint32_t ss = old->sector_size != 0 ? old->sector_size : 512;
+				apply_partial = 1;
+				mount_guard.disk = &current; mount_guard.part = old;
+				bad = pm_ffsv1_shrink_guarded(partpath, old->size, np->size, ss, 0,
+				    fs_mount_guard, &mount_guard, err, errlen) != 0;
+				if (!bad)
+					pm_format_progress(PM_SHRINK_BOUNDS, 88);
 			}
 		} else if (strcasecmp(old->fs, "ffs") == 0 && old->kind == PM_KIND_LABEL) {
 			uint64_t ffs_used = 0, need_bytes = 0, need_tmp = 0, avail_b = 0;
