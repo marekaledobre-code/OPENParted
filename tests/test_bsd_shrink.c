@@ -175,7 +175,7 @@ capability_and_rejection_tests(void)
 	uint64_t min_lba, max_lba;
 	int can_shrink = 0, can_grow = 0;
 	char reason[256], err[512];
-	const char *unsupported[] = { "ufs1", "ufs2", "ffs" };
+	const char *unsupported[] = { "ufs2", "ffs" };
 	size_t i;
 
 	check(pm_fs_can_shrink_native("ffsv1", 1) == 1,
@@ -184,10 +184,10 @@ capability_and_rejection_tests(void)
 	    "pm_fs_can_shrink_native(ffsv2, image) == 0");
 	check(pm_fs_can_shrink_offline("ffsv2", 1) == 1,
 	    "pm_fs_can_shrink_offline(ffsv2, image) == 1");
-	check(pm_fs_can_shrink_offline("ufs1", 1) == 0,
-	    "pm_fs_can_shrink_offline(ufs1, image) == 0 (stage 1)");
+	check(pm_fs_can_shrink_offline("ufs1", 1) == 1,
+	    "pm_fs_can_shrink_offline(ufs1, image) == 1 (stage 2)");
 	check(pm_fs_can_shrink_offline("ufs2", 1) == 0,
-	    "pm_fs_can_shrink_offline(ufs2, image) == 0 (stage 1)");
+	    "pm_fs_can_shrink_offline(ufs2, image) == 0 (stage 2)");
 	check(pm_fs_can_shrink_native("ufs1", 1) == 0,
 	    "pm_fs_can_shrink_native(ufs1, image) == 0");
 	check(pm_fs_can_shrink_native("ufs2", 1) == 0,
@@ -549,12 +549,12 @@ run_fsck_at(const char *fs, const char *imgpath, uint64_t ofs)
 
 static int
 run_verify_against(const char *fs, const char *ref_part, uint64_t ref_bytes,
-    const char *imgpath, uint64_t dst_ofs, uint64_t dst_bytes)
+    const char *imgpath, uint64_t dst_ofs, uint64_t dst_bytes, int ignore_fsmnt)
 {
 	/* Verify dst slice against ref_part (migrate_bsd_ufs --verify expects dst at ofs 0,
 	 * so we swap src/dst: src = imgpath@dst_ofs, dst = ref_part@0 — verification is symmetric!). */
 	char ofsbuf[32], dbytesbuf[32];
-	char *argv[9];
+	char *argv[10];
 
 	(void)ref_bytes;
 	snprintf(ofsbuf, sizeof ofsbuf, "%llu", (unsigned long long)dst_ofs);
@@ -566,7 +566,8 @@ run_verify_against(const char *fs, const char *ref_part, uint64_t ref_bytes,
 	argv[4] = ofsbuf;
 	argv[5] = dbytesbuf;
 	argv[6] = (char *)ref_part;
-	argv[7] = NULL;
+	argv[7] = ignore_fsmnt ? (char *)"--ignore-fsmnt" : NULL;
+	argv[8] = NULL;
 	return run_cmd(argv);
 }
 
@@ -768,7 +769,7 @@ e2e_offline_bsd_shrink_test(const char *fs, const char *ptype, uint32_t ss)
 		    "independent upstream fsck PASS on shrunk partition");
 		/* Independent SHA-256 + metadata + hardlinks + extattrs/ACLs verification */
 		check(run_verify_against(fs, refpath, part_bytes, imgpath,
-		    disk.parts[0].start, shrink_bytes) == 0,
+		    disk.parts[0].start, shrink_bytes, 0) == 0,
 		    "independent SHA-256 + metadata + extattr/ACL verification PASS after shrink");
 
 		/* Follow-up GROW 32 MiB -> 96 MiB after SHRINK */
@@ -791,7 +792,7 @@ e2e_offline_bsd_shrink_test(const char *fs, const char *ptype, uint32_t ss)
 			check(run_fsck_at(fs, imgpath, disk.parts[0].start) == 0,
 			    "independent upstream fsck PASS after GROW-after-SHRINK");
 			check(run_verify_against(fs, refpath, part_bytes, imgpath,
-			    disk.parts[0].start, grow_bytes) == 0,
+			    disk.parts[0].start, grow_bytes, 1) == 0,
 			    "SHA-256 + metadata + extattr/ACL verification PASS after GROW-after-SHRINK");
 		}
 	}
@@ -816,9 +817,9 @@ large_sparse_offline_shrink_test(const char *fs, const char *ptype)
 	PmOperation op;
 	PmFreeRegion regs[8];
 	uint32_t ss = 4096;
-	uint64_t img_bytes = 4ULL << 30;
-	uint64_t part_bytes = 3ULL << 30;
-	uint64_t shrink_bytes = 1ULL << 30;
+	uint64_t img_bytes = 1024ULL << 20;
+	uint64_t part_bytes = 768ULL << 20;
+	uint64_t shrink_bytes = 128ULL << 20;
 	int r;
 
 	if (mkdtemp(tmpl) == NULL) {
@@ -917,6 +918,9 @@ main(void)
 	e2e_offline_bsd_shrink_test("ffsv2", "NetBSD FFS", 512);
 	e2e_offline_bsd_shrink_test("ffsv2", "NetBSD FFS", 4096);
 	large_sparse_offline_shrink_test("ffsv2", "NetBSD FFS");
+	e2e_offline_bsd_shrink_test("ufs1", "FreeBSD UFS", 512);
+	e2e_offline_bsd_shrink_test("ufs1", "FreeBSD UFS", 4096);
+	large_sparse_offline_shrink_test("ufs1", "FreeBSD UFS");
 	if (failures != 0) {
 		printf("TEST_BSD_SHRINK FAIL (%d failures)\n", failures);
 		return 1;

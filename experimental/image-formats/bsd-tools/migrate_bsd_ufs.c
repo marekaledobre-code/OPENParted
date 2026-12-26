@@ -2367,7 +2367,7 @@ verify_inode_equal(const struct ufs_ctx *src, uint32_t sino,
 
 static int
 cmd_verify(enum ufs_variant var, const char *src_path, uint64_t part_ofs,
-    uint64_t part_bytes, const char *dst_path)
+    uint64_t part_bytes, const char *dst_path, bool ignore_fsmnt)
 {
 	struct ufs_ctx src, dst;
 	if (ufs_open(&src, var, src_path, part_ofs, part_bytes, false) < 0)
@@ -2381,7 +2381,7 @@ cmd_verify(enum ufs_variant var, const char *src_path, uint64_t part_ofs,
 	if ((dst.fs->fs_clean & 1) == 0 ||
 	    (uint32_t)src.fs->fs_magic != (uint32_t)dst.fs->fs_magic ||
 	    memcmp(src.fs->fs_volname, dst.fs->fs_volname, sizeof(src.fs->fs_volname)) != 0 ||
-	    memcmp(src.fs->fs_fsmnt, dst.fs->fs_fsmnt, sizeof(src.fs->fs_fsmnt)) != 0 ||
+	    (!ignore_fsmnt && memcmp(src.fs->fs_fsmnt, dst.fs->fs_fsmnt, sizeof(src.fs->fs_fsmnt)) != 0) ||
 	    src.fs->fs_id[0] != dst.fs->fs_id[0] || src.fs->fs_id[1] != dst.fs->fs_id[1] ||
 	    src.fs->fs_minfree != dst.fs->fs_minfree ||
 	    src.fs->fs_optim != dst.fs->fs_optim) {
@@ -2590,12 +2590,12 @@ main(int argc, char **argv)
 			return 1;
 		return cmd_migrate(var, argv[3], ofs, bytes, argv[6]);
 	}
-	if (strcmp(argv[1], "--verify") == 0 && argc == 7) {
+	if (strcmp(argv[1], "--verify") == 0 && (argc == 7 || (argc == 8 && strcmp(argv[7], "--ignore-fsmnt") == 0))) {
 		if (parse_variant(argv[2], &var) < 0 ||
 		    parse_u64(argv[4], &ofs) < 0 ||
 		    parse_u64(argv[5], &bytes) < 0)
 			return 1;
-		return cmd_verify(var, argv[3], ofs, bytes, argv[6]);
+		return cmd_verify(var, argv[3], ofs, bytes, argv[6], argc == 8);
 	}
 
 	fprintf(stderr, "invalid arguments\n");

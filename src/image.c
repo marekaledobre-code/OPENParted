@@ -5261,7 +5261,9 @@ pm_bsd_migrate_shrink_guarded(const char *src_path, uint64_t part_ofs,
 	}
 	avail_bytes = sfs.f_bavail > 0 ?
 	    (uint64_t)sfs.f_bavail * (uint64_t)sfs.f_bsize : 0;
-	need_work = used_bytes + (used_bytes / 4) + (new_bytes / 1024) + (32ULL << 20);
+	need_work = used_bytes + (used_bytes / 4) +
+	    (strcasecmp(var, "ufs1") == 0 ? (new_bytes / 128) : (new_bytes / 1024)) +
+	    (32ULL << 20);
 	if (avail_bytes < need_work) {
 		snprintf(err, errlen,
 		    "SHRINK %s: za mało wolnego miejsca roboczego w %s (%llu B dostępne, wymagane >= %llu B)",
