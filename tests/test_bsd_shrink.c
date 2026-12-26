@@ -175,7 +175,7 @@ capability_and_rejection_tests(void)
 	uint64_t min_lba, max_lba;
 	int can_shrink = 0, can_grow = 0;
 	char reason[256], err[512];
-	const char *unsupported[] = { "ufs2", "ffs" };
+	const char *unsupported[] = { "ffs" };
 	size_t i;
 
 	check(pm_fs_can_shrink_native("ffsv1", 1) == 1,
@@ -185,9 +185,9 @@ capability_and_rejection_tests(void)
 	check(pm_fs_can_shrink_offline("ffsv2", 1) == 1,
 	    "pm_fs_can_shrink_offline(ffsv2, image) == 1");
 	check(pm_fs_can_shrink_offline("ufs1", 1) == 1,
-	    "pm_fs_can_shrink_offline(ufs1, image) == 1 (stage 2)");
-	check(pm_fs_can_shrink_offline("ufs2", 1) == 0,
-	    "pm_fs_can_shrink_offline(ufs2, image) == 0 (stage 2)");
+	    "pm_fs_can_shrink_offline(ufs1, image) == 1");
+	check(pm_fs_can_shrink_offline("ufs2", 1) == 1,
+	    "pm_fs_can_shrink_offline(ufs2, image) == 1");
 	check(pm_fs_can_shrink_native("ufs1", 1) == 0,
 	    "pm_fs_can_shrink_native(ufs1, image) == 0");
 	check(pm_fs_can_shrink_native("ufs2", 1) == 0,
@@ -829,7 +829,7 @@ large_sparse_offline_shrink_test(const char *fs, const char *ptype)
 	snprintf(imgpath, sizeof imgpath, "%s/disk4g.img", tmpl);
 
 	check(create_gpt_image_ss(imgpath, img_bytes, ss, &disk, err, sizeof err) == 0,
-	    "create 4 GiB multi-CG sparse GPT image (4096B)");
+	    "create 1 GiB multi-CG sparse GPT image (4096B)");
 
 	pm_plan_init(&plan);
 	memset(&op, 0, sizeof op);
@@ -841,7 +841,7 @@ large_sparse_offline_shrink_test(const char *fs, const char *ptype)
 	r = (pm_plan_add(&plan, &op, err, sizeof err) == 0 &&
 	    pm_plan_execute_image(imgpath, &disk, &plan, &out, err, sizeof err) == 0) ? 0 : -1;
 	if (r != 0) printf("  create 3G err: %s\n", err);
-	check(r == 0, "create 3 GiB GPT partition");
+	check(r == 0, "create 768 MiB GPT partition");
 	if (r != 0) goto done;
 	pm_disk_free(&disk);
 	disk = out;
@@ -854,7 +854,7 @@ large_sparse_offline_shrink_test(const char *fs, const char *ptype)
 	r = (pm_plan_add(&plan, &op, err, sizeof err) == 0 &&
 	    pm_plan_execute_image(imgpath, &disk, &plan, &out, err, sizeof err) == 0) ? 0 : -1;
 	if (r != 0) printf("  format 3G err: %s\n", err);
-	check(r == 0, "FORMAT 3 GiB BSD partition");
+	check(r == 0, "FORMAT 768 MiB BSD partition");
 	if (r != 0) goto done;
 	pm_disk_free(&disk);
 	disk = out;
@@ -863,15 +863,15 @@ large_sparse_offline_shrink_test(const char *fs, const char *ptype)
 	snprintf(ofsbuf, sizeof ofsbuf, "%llu", (unsigned long long)disk.parts[0].start);
 	{
 		char *sd[] = { (char *)"build/seed_bsd_ufs", (char *)fs, imgpath, ofsbuf, NULL };
-		check(run_cmd(sd) == 0, "seed files in last CG of 3 GiB partition");
+		check(run_cmd(sd) == 0, "seed files in last CG of 768 MiB partition");
 	}
 	check(run_fsck_at(fs, imgpath, disk.parts[0].start) == 0,
-	    "3 GiB seeded source passes independent fsck");
+	    "768 MiB seeded source passes independent fsck");
 
 	pm_disk_free(&disk);
 	pm_disklist_init(&list);
 	check(pm_image_load(imgpath, &list, err, sizeof err) == 0 && list.count == 1,
-	    "reload 3 GiB GPT image");
+	    "reload 768 MiB GPT image");
 	disk = list.disks[0];
 
 	/* Shrink 3 GiB -> 1 GiB via single RESIZE + APPLY */
@@ -884,7 +884,7 @@ large_sparse_offline_shrink_test(const char *fs, const char *ptype)
 	r = pm_plan_execute_image(imgpath, &disk, &plan, &out, err, sizeof err);
 	if (r != 0)
 		printf("  3G shrink err: %s\n", err);
-	snprintf(label, sizeof label, "%s 3 GiB -> 1 GiB SHRINK OK", fs);
+	snprintf(label, sizeof label, "%s 768 MiB -> 128 MiB SHRINK OK", fs);
 	check(r == 0, label);
 	if (r == 0) {
 		size_t nreg;
@@ -892,12 +892,12 @@ large_sparse_offline_shrink_test(const char *fs, const char *ptype)
 		disk = out;
 		check(disk.part_count == 1 && disk.parts[0].size == shrink_bytes &&
 		    strcasecmp(disk.parts[0].fs, fs) == 0 && disk.parts[0].fs_confirmed,
-		    "3 GiB shrunk partition reloaded as 1 GiB confirmed FS");
+		    "768 MiB shrunk partition reloaded as 128 MiB confirmed FS");
 		nreg = pm_disk_free_regions(&disk, regs, 8, err, sizeof err);
 		check(nreg >= 1 && regs[nreg - 1].size_bytes >= (part_bytes - shrink_bytes),
-		    "2 GiB recovered free space visible after 3G->1G shrink");
+		    "640 MiB recovered free space visible after 768M->128M shrink");
 		check(run_fsck_at(fs, imgpath, disk.parts[0].start) == 0,
-		    "independent upstream fsck PASS on 3G->1G shrunk partition");
+		    "independent upstream fsck PASS on 768M->128M shrunk partition");
 	}
 
 done:
@@ -921,6 +921,9 @@ main(void)
 	e2e_offline_bsd_shrink_test("ufs1", "FreeBSD UFS", 512);
 	e2e_offline_bsd_shrink_test("ufs1", "FreeBSD UFS", 4096);
 	large_sparse_offline_shrink_test("ufs1", "FreeBSD UFS");
+	e2e_offline_bsd_shrink_test("ufs2", "FreeBSD UFS", 512);
+	e2e_offline_bsd_shrink_test("ufs2", "FreeBSD UFS", 4096);
+	large_sparse_offline_shrink_test("ufs2", "FreeBSD UFS");
 	if (failures != 0) {
 		printf("TEST_BSD_SHRINK FAIL (%d failures)\n", failures);
 		return 1;

@@ -529,8 +529,9 @@ pm_fs_can_shrink_offline(const char *id, int image_backend)
 {
 	if (id == NULL)
 		return 0;
-	/* Stage 2: NetBSD FFSv2 and FreeBSD UFS1 enabled; FreeBSD UFS2 follows in stage 3. */
-	if (strcasecmp(id, "ffsv2") != 0 && strcasecmp(id, "ufs1") != 0)
+	if (strcasecmp(id, "ffsv2") != 0 &&
+	    strcasecmp(id, "ufs1") != 0 &&
+	    strcasecmp(id, "ufs2") != 0)
 		return 0;
 	return pm_fs_tool_path(id, image_backend) != NULL &&
 	    pm_fsck_tool_path(id, image_backend) != NULL &&
