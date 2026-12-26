@@ -299,6 +299,37 @@ capability_and_rejection_tests(void)
 	check(pm_plan_validate(&disk, &plan, &caps, err, sizeof err) != 0,
 	    "ffsv1 shrink requires single-op APPLY");
 
+	/* Device-mode (image_backed=0) limits & diagnostic checks for all 4 BSD variants */
+	{
+		const char *variants[] = { "ffsv1", "ffsv2", "ufs1", "ufs2" };
+		size_t vi;
+		disk.image_backed = 0;
+		disk.parts[0].size = (disk.last_usable_lba + 1 - (disk.parts[0].start / 512)) * 512;
+		for (vi = 0; vi < 4; vi++) {
+			int expect_avail = (vi == 0) ? pm_fs_can_shrink_native("ffsv1", 0) :
+			    pm_fs_can_shrink_offline(variants[vi], 0);
+			snprintf(disk.parts[0].fs, sizeof disk.parts[0].fs, "%s", variants[vi]);
+			disk.parts[0].fs_confirmed = 0;
+			reason[0] = '\0';
+			check(pm_partition_resize_limits(&disk, &disk.parts[0],
+			    &min_lba, &max_lba, &can_shrink, &can_grow, reason, sizeof reason) == 0 &&
+			    can_shrink == 0 && strstr(reason, "nie jest obsługiwane") == NULL,
+			    "device-mode unconfirmed BSD FS gives accurate diagnostic");
+
+			disk.parts[0].fs_confirmed = 1;
+			reason[0] = '\0';
+			check(pm_partition_resize_limits(&disk, &disk.parts[0],
+			    &min_lba, &max_lba, &can_shrink, &can_grow, reason, sizeof reason) == 0 &&
+			    can_shrink == expect_avail,
+			    "device-mode confirmed BSD FS can_shrink matches trusted tool availability");
+			if (!expect_avail) {
+				check(strstr(reason, "/usr/local/sbin/openparted") != NULL &&
+				    strstr(reason, "nie jest obsługiwane") == NULL,
+				    "device-mode missing tools reason names /usr/local/sbin/openparted");
+			}
+		}
+	}
+
 	pm_disk_free(&disk);
 }
 

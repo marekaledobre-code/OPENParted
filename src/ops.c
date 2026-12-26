@@ -1714,7 +1714,8 @@ pm_plan_validate(const PmDisk *disk, const PmPlan *plan,
 				}
 			}
 			if (caps->device_backend && rp != NULL &&
-			    strcasecmp(rp->fs, "ffs") == 0 &&
+			    (strcasecmp(rp->fs, "ffs") == 0 ||
+			    pm_fs_can_shrink_offline(rp->fs, 0)) &&
 			    op->size_lba < pm_partition_size_lba(rp) &&
 			    op->backup_dir[0] != '\0') {
 				if (pm_backup_dir_validate(op->backup_dir, &sim, rp,
@@ -3398,7 +3399,23 @@ pm_partition_resize_limits(const PmDisk *disk, const PmPartition *part,
 				    "zmniejszania (blok 4096 B, czysty "
 				    "wewnętrzny journal, bez "
 				    "encryption/meta_bg/bigalloc).", part->id);
-			else
+			else if (pm_fs_foreign_ufs(part->fs) && !part->fs_confirmed)
+				snprintf(reason, reasonlen,
+				    "Za partycją %s nie ma wolnego miejsca; "
+				    "zmniejszanie %s jest zablokowane — brak potwierdzonej sygnatury systemu plików.",
+				    part->id, part->fs);
+			else if (pm_fs_foreign_ufs(part->fs) &&
+			    !fs_can_shrink(part->fs, disk->image_backed)) {
+				const char *req = strcasecmp(part->fs, "ffsv1") == 0 ?
+				    "resize_netbsd" :
+				    (strcasecmp(part->fs, "ffsv2") == 0 ?
+				    "newfs_netbsd, fsck_netbsd, migrate_bsd_ufs" :
+				    "newfs_freebsd, fsck_freebsd, migrate_bsd_ufs");
+				snprintf(reason, reasonlen,
+				    "Za partycją %s nie ma wolnego miejsca; "
+				    "zmniejszanie %s wymaga zaufanych narzędzi w /usr/local/sbin/openparted (%s).",
+				    part->id, part->fs, req);
+			} else
 				snprintf(reason, reasonlen,
 				    "Za partycją %s nie ma wolnego miejsca; "
 				    "zmniejszanie systemu plików %s nie jest "
@@ -3437,7 +3454,23 @@ pm_partition_resize_limits(const PmDisk *disk, const PmPartition *part,
 				    "brak zaufanego ntfsresize. Zmniejszanie "
 				    "NTFS jest niedostępne.",
 				    (unsigned long long)*max_lba);
-			else
+			else if (pm_fs_foreign_ufs(part->fs) && !part->fs_confirmed)
+				snprintf(reason, reasonlen,
+				    "Można powiększyć do %llu sektorów; "
+				    "zmniejszanie %s jest zablokowane — brak potwierdzonej sygnatury systemu plików.",
+				    (unsigned long long)*max_lba, part->fs);
+			else if (pm_fs_foreign_ufs(part->fs) &&
+			    !fs_can_shrink(part->fs, disk->image_backed)) {
+				const char *req = strcasecmp(part->fs, "ffsv1") == 0 ?
+				    "resize_netbsd" :
+				    (strcasecmp(part->fs, "ffsv2") == 0 ?
+				    "newfs_netbsd, fsck_netbsd, migrate_bsd_ufs" :
+				    "newfs_freebsd, fsck_freebsd, migrate_bsd_ufs");
+				snprintf(reason, reasonlen,
+				    "Można powiększyć do %llu sektorów; "
+				    "zmniejszanie %s wymaga zaufanych narzędzi w /usr/local/sbin/openparted (%s).",
+				    (unsigned long long)*max_lba, part->fs, req);
+			} else
 				snprintf(reason, reasonlen,
 				    "Można powiększyć do %llu sektorów; "
 				    "zmniejszanie systemu plików %s nie jest "

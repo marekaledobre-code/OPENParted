@@ -4864,7 +4864,7 @@ struct ResizeCtx {
 	uint64_t left_min_start, left_max_lba, free_before_lba;
 	uint32_t sector_size;
 	int fs_resize, can_left, left_mode;
-	int ext, ffs, fat, ntfs, mounted;
+	int ext, ffs, offline_bsd, fat, ntfs, mounted;
 	int updating, last_growing;
 };
 
@@ -5066,7 +5066,7 @@ resize_spin_changed(GtkSpinButton *spin, gpointer data)
 		gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ctx->grow), FALSE);
 	ctx->last_growing = growing;
 	if (ctx->bdir_label != NULL && ctx->bdir_box != NULL && ctx->bdir_info != NULL) {
-		gboolean show_bdir = ctx->ffs && n < ctx->current_lba;
+		gboolean show_bdir = (ctx->ffs || ctx->offline_bsd) && n < ctx->current_lba;
 		gtk_widget_set_visible(ctx->bdir_label, show_bdir);
 		gtk_widget_set_visible(ctx->bdir_box, show_bdir);
 		gtk_widget_set_visible(ctx->bdir_info, show_bdir);
@@ -5434,6 +5434,8 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 	ctx.sector_size = ss;
 	ctx.ext = ext;
 	ctx.ffs = ffs;
+	ctx.offline_bsd = app->mode != PM_MODE_IMAGE &&
+	    pm_fs_can_shrink_offline(part->fs, 0);
 	ctx.fat = fat;
 	ctx.mounted = mounted;
 	ctx.disk = disk;
@@ -5458,12 +5460,15 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 		g_signal_connect(ctx.left_check, "toggled",
 		    G_CALLBACK(resize_left_toggled), &ctx);
 	}
-	if (ffs && part->kind == PM_KIND_LABEL && app->mode != PM_MODE_IMAGE && shrink) {
+	if (((ffs && part->kind == PM_KIND_LABEL) || ctx.offline_bsd) &&
+	    app->mode != PM_MODE_IMAGE && shrink) {
 		char def_bdir[PM_TEXT_LEN];
 		GtkWidget *browse_btn;
 
 		pick_default_ffs_backup_dir(disk, part, def_bdir, sizeof def_bdir);
-		ctx.bdir_label = gtk_label_new("Katalog kopii dump (SHRINK FFS):");
+		ctx.bdir_label = gtk_label_new(ctx.offline_bsd ?
+		    "Katalog roboczy (BSD SHRINK):" :
+		    "Katalog kopii dump (SHRINK FFS):");
 		gtk_label_set_xalign(GTK_LABEL(ctx.bdir_label), 0.0f);
 		ctx.bdir_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
 		ctx.bdir_entry = gtk_entry_new();
@@ -5522,7 +5527,7 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 	gtk_container_add(GTK_CONTAINER(gtk_dialog_get_content_area(GTK_DIALOG(dialog))), grid);
 	gtk_widget_show_all(dialog);
 	if (ctx.bdir_label != NULL) {
-		gboolean show_bdir = ctx.ffs && current > minimum &&
+		gboolean show_bdir = (ctx.ffs || ctx.offline_bsd) && current > minimum &&
 		    (uint64_t)gtk_spin_button_get_value(GTK_SPIN_BUTTON(spin)) < current;
 		gtk_widget_set_visible(ctx.bdir_label, show_bdir);
 		gtk_widget_set_visible(ctx.bdir_box, show_bdir);
@@ -5571,14 +5576,16 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 		op.size_lba = selected;
 		op.grow_fs = ctx.left_mode ? 1 : (ctx.fs_resize && growing &&
 		    gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(grow)));
-		if (ffs && !growing && ctx.bdir_entry != NULL) {
+		if ((ffs || ctx.offline_bsd) && !growing && ctx.bdir_entry != NULL) {
 			const char *bdir = gtk_entry_get_text(GTK_ENTRY(ctx.bdir_entry));
 			char berr[256] = "";
 
 			if (pm_backup_dir_validate(bdir, disk, part, NULL,
 			    berr, sizeof berr) != 0) {
 				gtk_widget_destroy(dialog);
-				app_error(app, "Nieprawidłowy katalog kopii dump", berr);
+				app_error(app, ctx.offline_bsd ?
+				    "Nieprawidłowy katalog roboczy" :
+				    "Nieprawidłowy katalog kopii dump", berr);
 				return;
 			}
 			snprintf(op.backup_dir, sizeof op.backup_dir, "%s", bdir);

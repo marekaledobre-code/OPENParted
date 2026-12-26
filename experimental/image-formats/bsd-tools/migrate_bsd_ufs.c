@@ -182,6 +182,38 @@ calc_crc32c(uint32_t crc, const void *buf, size_t len)
 /* ---------- Low-level I/O helpers ---------- */
 
 static int
+pread_aligned_bounce(int fd, void *buf, size_t len, uint64_t off)
+{
+	const uint64_t align = 4096;
+	uint64_t aoff = off & ~(align - 1);
+	size_t head = (size_t)(off - aoff);
+	size_t alen = (size_t)(((uint64_t)head + len + align - 1) & ~(align - 1));
+	uint8_t *tmp = malloc(alen);
+	size_t done = 0;
+
+	if (!tmp)
+		return -1;
+	while (done < alen) {
+		ssize_t r = pread(fd, tmp + done, alen - done, (off_t)(aoff + done));
+		if (r < 0) {
+			if (errno == EINTR)
+				continue;
+			free(tmp);
+			return -1;
+		}
+		if (r == 0) {
+			errno = EIO;
+			free(tmp);
+			return -1;
+		}
+		done += (size_t)r;
+	}
+	memcpy(buf, tmp + head, len);
+	free(tmp);
+	return 0;
+}
+
+static int
 pread_full(int fd, void *buf, size_t len, uint64_t off)
 {
 	uint8_t *p = (uint8_t *)buf;
@@ -190,6 +222,8 @@ pread_full(int fd, void *buf, size_t len, uint64_t off)
 		if (r < 0) {
 			if (errno == EINTR)
 				continue;
+			if (errno == EINVAL && ((off & 4095ULL) != 0 || (len & 4095U) != 0))
+				return pread_aligned_bounce(fd, p, len, off);
 			return -1;
 		}
 		if (r == 0) {

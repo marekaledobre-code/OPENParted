@@ -203,7 +203,7 @@ apply_fs_probe(PmPartition *parts, size_t count, uint64_t start, uint64_t size,
 				id = "ffs";
 				if (pm_fs_foreign_ufs(def)) {
 					id = "none";
-					if (fs[3] && ffs_size == size)
+					if (fs[3] && ffs_size > 0 && ffs_size <= size)
 						id = def[0] == 'u' ?
 						    (fs[3] == '1' ? "ufs1" : "ufs2") :
 						    (fs[3] == '1' ? "ffsv1" : "ffsv2");
