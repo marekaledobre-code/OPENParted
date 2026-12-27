@@ -14,16 +14,31 @@ cd "$(dirname "$0")/.." || exit 1
 fail=0
 checks_run=0
 
+# Jednorazowo usuwa komentarze C ze źródeł (/* ... */ i // ...),
+# zachowując literały — zapobiega fałszywym wynikom PASS/FAIL z komentarzy.
+STRIP_DIR=$(mktemp -d /tmp/pm-audit-strip.XXXXXX) || exit 1
+trap 'rm -rf "$STRIP_DIR"' EXIT
+mkdir -p "$STRIP_DIR/src" "$STRIP_DIR/include"
+for _f in src/*.c include/*.h; do
+	cc -E -fpreprocessed -dD -P "$_f" 2>/dev/null > "$STRIP_DIR/$_f" || cp "$_f" "$STRIP_DIR/$_f"
+done
+
+strip_comments() {
+	for _sf in "$@"; do
+		cat "$STRIP_DIR/$_sf"
+	done
+}
+
 absent_all() {
 	pattern=$1
 	desc=$2
 	checks_run=$((checks_run + 1))
-	if grep -nE -- "$pattern" src/*.c include/*.h >/dev/null 2>&1; then
-		echo "AUDIT FAIL: $desc"
-		grep -nE -- "$pattern" src/*.c include/*.h | head -5
+	if grep -nE -- "$pattern" "$STRIP_DIR"/src/*.c "$STRIP_DIR"/include/*.h >/dev/null 2>&1; then
+		echo "AUDIT FAIL [static]: $desc"
+		grep -nE -- "$pattern" "$STRIP_DIR"/src/*.c "$STRIP_DIR"/include/*.h | head -5
 		fail=1
 	else
-		echo "AUDIT OK:   $desc"
+		echo "AUDIT OK [static]:   $desc"
 	fi
 }
 
@@ -31,10 +46,10 @@ present() {
 	pattern=$1
 	desc=$2
 	checks_run=$((checks_run + 1))
-	if grep -qE -- "$pattern" src/*.c include/*.h 2>/dev/null; then
-		echo "AUDIT OK:   $desc"
+	if grep -qE -- "$pattern" "$STRIP_DIR"/src/*.c "$STRIP_DIR"/include/*.h 2>/dev/null; then
+		echo "AUDIT OK [static]:   $desc"
 	else
-		echo "AUDIT FAIL: $desc"
+		echo "AUDIT FAIL [static]: $desc"
 		fail=1
 	fi
 }
@@ -44,10 +59,10 @@ present_in() {
 	pattern=$2
 	desc=$3
 	checks_run=$((checks_run + 1))
-	if grep -qE -- "$pattern" "$file" 2>/dev/null; then
-		echo "AUDIT OK:   $desc"
+	if grep -qE -- "$pattern" "$STRIP_DIR/$file" 2>/dev/null; then
+		echo "AUDIT OK [static]:   $desc"
 	else
-		echo "AUDIT FAIL: $desc"
+		echo "AUDIT FAIL [static]: $desc"
 		fail=1
 	fi
 }
@@ -57,12 +72,33 @@ absent_in() {
 	pattern=$2
 	desc=$3
 	checks_run=$((checks_run + 1))
-	if grep -qE -- "$pattern" "$file" 2>/dev/null; then
-		echo "AUDIT FAIL: $desc"
-		grep -nE -- "$pattern" "$file" | head -5
+	if grep -qE -- "$pattern" "$STRIP_DIR/$file" 2>/dev/null; then
+		echo "AUDIT FAIL [static]: $desc"
+		grep -nE -- "$pattern" "$STRIP_DIR/$file" | head -5
 		fail=1
 	else
-		echo "AUDIT OK:   $desc"
+		echo "AUDIT OK [static]:   $desc"
+	fi
+}
+
+nm_absent() {
+	sym_re=$1
+	desc=$2
+	shift 2
+	checks_run=$((checks_run + 1))
+	found=""
+	for obj in "$@"; do
+		[ -f "$obj" ] || continue
+		m=$(nm -u "$obj" 2>/dev/null | awk '{print $NF}' | grep -E "^(${sym_re})$" || true)
+		if [ -n "$m" ]; then
+			found="$found $obj:$m"
+		fi
+	done
+	if [ -n "$found" ]; then
+		echo "AUDIT FAIL [binary/nm]: $desc ($found)"
+		fail=1
+	else
+		echo "AUDIT OK [binary/nm]:   $desc"
 	fi
 }
 
@@ -122,7 +158,7 @@ for f in src/*.c; do
 	src/image.c|src/ops.c|src/device.c|src/priv_helper.c) continue ;;
 	src/gui_app.c) continue ;;
 	esac
-	if grep -qE 'O_WRONLY|O_RDWR|O_CREAT|O_TRUNC|O_APPEND' "$f"; then
+	if strip_comments "$f" | grep -qE 'O_WRONLY|O_RDWR|O_CREAT|O_TRUNC|O_APPEND'; then
 		bad_write="$bad_write $f"
 	fi
 done
@@ -140,7 +176,7 @@ for f in src/*.c; do
 	src/image.c|src/ops.c|src/device.c|src/priv_helper.c) continue ;;
 	src/gui_app.c) continue ;;
 	esac
-	if grep -qE '(^|[^a-zA-Z_])open[[:space:]]*\(' "$f"; then
+	if strip_comments "$f" | grep -qE '(^|[^a-zA-Z_])open[[:space:]]*\('; then
 		bad_open="$bad_open $f"
 	fi
 done
@@ -177,14 +213,14 @@ present_in src/ops.c 'PMPLAN 2' 'format planu urządzenia (z tożsamością)'
 present_in src/ops.c 'identity=' 'tożsamość nośnika zapisana w planie'
 present_in src/identity.c 'OPENPARTED-MEDIUM-1' 'tożsamość liczona z surowych sektorów'
 present_in src/device.c 'verify_device_fd' 'weryfikacja tożsamości na deskryptorze'
-present_in src/device.c 'DIOCGDINFO' 'geometria jądra z właściwego deskryptora'
+present_in src/device.c 'descriptor_geometry\(' 'geometria odczytywana z otwartego deskryptora bez ioctl'
 present_in src/image.c 'validate_gpt_fd' 'walidacja obu kopii GPT'
 present_in src/image.c 'kopia nagłówka niezgodna z głównym' 'spójność primary/backup GPT'
 present_in src/pm_types.c 'pm_fs_classify_ext' 'wspólna klasyfikacja ext2/3/4'
 present_in src/model.c 'ext2/3/4' 'typ ext niepotwierdzony w GUI'
 present_in src/device.c 'PMCHECK precheck=ok full=no' 'uczciwa kontrola wstępna bez root'
 present_in src/device.c 'PMCHECK full=ok' 'pełna kontrola z root'
-absent_all 'ioctl\\([^)]*DIOCGDINFO' 'brak ioctl disklabel niezgodnego z pledge'
+absent_all 'ioctl[[:space:]]*\([^)]*DIOCGDINFO' 'brak ioctl DIOCGDINFO niezgodnego z pledge'
 present_in src/ops.c 'pm_disk_fingerprint' 'odcisk tablicy w planie'
 
 # Backend urządzeń.
@@ -298,6 +334,21 @@ if [ -n "$guard_line" ] && [ -n "$exec_line" ] && [ "$guard_line" -lt "$exec_lin
 else
 	echo "AUDIT FAIL: brak kontroli przed execv"
 	fail=1
+fi
+
+
+# Kontrole kompilacyjne / symboli binarnych (nie do oszukania komentarzem ani makrem).
+if [ -f build/device.o ] && [ -f build/gui_app.o ]; then
+	nm_absent 'system|popen|execl|execlp|execle|execvp|execvpe|posix_spawn|getpass|readpassphrase' \
+	    'brak zakazanych wywołań powłoki/hasła w skompilowanych obiektach' build/*.o
+	nm_absent 'pwrite' \
+	    'GUI, pomocnik, klient i device_main nie importują pwrite()' \
+	    build/gui_app.o build/priv_helper.o build/priv_client.o build/device_main.o
+	nm_absent 'open|openat' \
+	    'device_main nie importuje open()/openat()' build/device_main.o
+	nm_absent 'ioctl' \
+	    'device.o i priv_helper.o nie importują ioctl()' \
+	    build/device.o build/priv_helper.o
 fi
 
 echo "== Audyt: $checks_run sprawdzeń, błędów: $fail =="

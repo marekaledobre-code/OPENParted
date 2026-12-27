@@ -1413,6 +1413,24 @@ security_regression_test(void)
 	    list.count == 1 && !list.disks[0].write_allowed,
 	    "sec: raw disklabel d_npartitions=65535 nie crashuje i blokuje zapis");
 	pm_disklist_clear(&list);
+	/* Sprawdź także pm_image_verify_label_fd() z d_npartitions=65535 */
+	fd = open(bad_dl, O_RDONLY);
+	check(fd >= 0, "sec: otwarcie bad_dl dla pm_image_verify_label_fd");
+	if (fd >= 0) {
+		PmPartition outer;
+
+		memset(&outer, 0, sizeof outer);
+		strlcpy(outer.id, "GPT 1", sizeof outer.id);
+		outer.start = 0;
+		outer.size = 8192;
+		outer.sector_size = 512;
+		outer.start_known = 1;
+		outer.size_known = 1;
+		check(pm_image_verify_label_fd(fd, &outer, NULL, 0, err,
+		    sizeof err) != 0,
+		    "sec: pm_image_verify_label_fd odrzuca d_npartitions=65535 bez crasha");
+		close(fd);
+	}
 
 	/* Corrupted disklabel inside MBR OpenBSD container + invalid d_secsize */
 	memset(buf, 0, 8192);
@@ -1545,7 +1563,14 @@ security_regression_test(void)
 		for (i = 0; i < (int)sizeof ent; i++)
 			if (ent[i] != 0)
 				nz = 1;
-		check(nz == 0, "sec: puste sektory wpisów GPT wyzerowane czysto");
+		check(nz == 0, "sec: puste sektory głównych wpisów GPT wyzerowane czysto");
+		nz = 0;
+		check(pread(fd, ent, sizeof ent, (68 - 33) * 512) == (ssize_t)sizeof ent,
+		    "sec: odczyt zapasowej tablicy wpisów po pm_image_init");
+		for (i = 0; i < (int)sizeof ent; i++)
+			if (ent[i] != 0)
+				nz = 1;
+		check(nz == 0, "sec: puste sektory zapasowych wpisów GPT wyzerowane czysto");
 		close(fd);
 	}
 
