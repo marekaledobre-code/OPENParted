@@ -1613,6 +1613,140 @@ security_regression_test(void)
 	unlink(ext_out);
 }
 
+
+static void
+ntfs_gap_regression_test(void)
+{
+	const char *p2t = "tests/out/sec_ntfs_2t.img";
+	const char *pdirty = "tests/out/sec_ntfs_dirty.img";
+	uint32_t secs[2] = { 512, 4096 };
+	PmDisk d;
+	PmPartition *p, part;
+	struct stat st;
+	unsigned char blk[4096], chk[4096];
+	char err[256] = "", det[32] = "";
+	size_t si, i;
+	int fd;
+
+	if (!pm_fs_available("NTFS", 1))
+		return;
+
+	/* 1. Dirty-partition overwrite test (512 B & 4096 B): head, tail, 64 MiB mirror */
+	for (si = 0; si < 2; si++) {
+		uint32_t ss = secs[si];
+		uint64_t pstart = 1ULL << 20;
+		uint64_t psize = 256ULL << 20;
+		int stale = 0;
+
+		check(make_image(pdirty, pstart + psize + (1ULL << 20)) == 0,
+		    "ntfs_gap: utworzono obraz dirty 256 MiB");
+		fd = open(pdirty, O_RDWR);
+		check(fd >= 0, "ntfs_gap: otwarcie obrazu dirty");
+		if (fd >= 0) {
+			unsigned char extm[2] = { 0x53, 0xef };
+
+			memset(blk, 0xa5, sizeof blk);
+			(void)pwrite(fd, blk, sizeof blk,
+			    (off_t)(pstart + 1024));
+			(void)pwrite(fd, extm, sizeof extm,
+			    (off_t)(pstart + 1024 + 56));
+			(void)pwrite(fd, "_BHRfS_M", 8,
+			    (off_t)(pstart + 0x10040));
+			(void)pwrite(fd, blk, sizeof blk,
+			    (off_t)(pstart + (64ULL << 20)));
+			(void)pwrite(fd, "_BHRfS_M", 8,
+			    (off_t)(pstart + (64ULL << 20) + 0x40));
+			(void)pwrite(fd, blk, sizeof blk,
+			    (off_t)(pstart + psize - 8192));
+			close(fd);
+		}
+		memset(&part, 0, sizeof part);
+		strlcpy(part.id, "GPT 1", sizeof part.id);
+		strlcpy(part.type, "NTFS", sizeof part.type);
+		part.sector_size = ss;
+		part.start = pstart;
+		part.size = psize;
+		part.start_known = 1;
+		part.size_known = 1;
+		check(pm_image_format_partition(pdirty, &part, "NTFS", err,
+		    sizeof err) == 0,
+		    "ntfs_gap: formatowanie NTFS na dirty 256 MiB");
+		check(pm_image_verify_format(pdirty, &part, "NTFS", det,
+		    sizeof det) == 0 && strcmp(det, "NTFS") == 0,
+		    "ntfs_gap: weryfikacja NTFS po nadpisaniu");
+		fd = open(pdirty, O_RDONLY);
+		if (fd >= 0) {
+			if (pread(fd, chk, sizeof chk,
+			    (off_t)(pstart + (64ULL << 20))) !=
+			    (ssize_t)sizeof chk)
+				stale = 1;
+			for (i = 0; i < sizeof chk; i++)
+				if (chk[i] != 0)
+					stale = 1;
+			if (pread(fd, chk, 8, (off_t)(pstart + 0x10040)) != 8 ||
+			    memcmp(chk, "_BHRfS_M", 8) == 0)
+				stale = 1;
+			if (pread(fd, chk, sizeof chk,
+			    (off_t)(pstart + psize - 8192)) !=
+			    (ssize_t)sizeof chk)
+				stale = 1;
+			for (i = 0; i < sizeof chk; i++)
+				if (chk[i] == 0xa5)
+					stale = 1;
+			close(fd);
+		} else {
+			stale = 1;
+		}
+		check(stale == 0,
+		    "ntfs_gap: usunięte stare sygnatury (head/tail/64 MiB Btrfs)");
+		unlink(pdirty);
+	}
+
+	/* 2. 100 GiB NTFS @ 1.8 TiB inside 2 TiB sparse GPT image */
+	check(make_image(p2t, 2ULL << 40) == 0,
+	    "ntfs_gap: utworzono obraz 2 TiB sparse");
+	memset(&d, 0, sizeof d);
+	d.scheme = PM_SCHEME_GPT;
+	d.sector_size = 512;
+	d.total_sectors = (2ULL << 40) / 512;
+	d.size = 2ULL << 40;
+	d.size_known = 1;
+	d.first_usable_lba = 34;
+	d.last_usable_lba = d.total_sectors - 34;
+	d.gpt_entry_count = 128;
+	d.gpt_entry_size = 128;
+	strlcpy(d.gpt_disk_guid, "99999999-8888-4777-8666-555555555555",
+	    sizeof d.gpt_disk_guid);
+	p = pm_disk_add_part(&d, PM_KIND_GPT);
+	check(p != NULL, "ntfs_gap: dodano partycję 100 GiB NTFS");
+	if (p != NULL) {
+		strlcpy(p->id, "GPT 1", sizeof p->id);
+		strlcpy(p->type, "NTFS", sizeof p->type);
+		strlcpy(p->fs, "NTFS", sizeof p->fs);
+		strlcpy(p->unique_guid,
+		    "22222222-2222-4222-8222-222222222222",
+		    sizeof p->unique_guid);
+		p->index = 1;
+		p->sector_size = 512;
+		p->start = 1800ULL << 30;
+		p->size = 100ULL << 30;
+		p->start_known = 1;
+		p->size_known = 1;
+		check(pm_image_write(p2t, &d, err, sizeof err) == 0,
+		    "ntfs_gap: zapis GPT 2 TiB");
+		check(pm_image_format_partition(p2t, &d.parts[0], "NTFS", err,
+		    sizeof err) == 0,
+		    "ntfs_gap: formatowanie 100 GiB NTFS @ 1.8 TiB");
+		check(pm_image_verify_format(p2t, &d.parts[0], "NTFS", det,
+		    sizeof det) == 0 && strcmp(det, "NTFS") == 0,
+		    "ntfs_gap: weryfikacja 100 GiB NTFS @ 1.8 TiB");
+		check(stat(p2t, &st) == 0 && (st.st_blocks / 2048) < 128,
+		    "ntfs_gap: zachowanie sparse 2 TiB (< 128 MiB na dysku)");
+	}
+	pm_disk_free(&d);
+	unlink(p2t);
+}
+
 int
 main(void)
 {
@@ -1631,6 +1765,7 @@ main(void)
 	foreign_partition_test();
 	foreign_signature_test();
 	security_regression_test();
+	ntfs_gap_regression_test();
 	printf("%d/%d sprawdzeń OK\n", checks - failures, checks);
 	if (failures != 0) {
 		printf("TEST_IMAGE FAIL\n");

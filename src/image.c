@@ -2955,7 +2955,7 @@ static void
 ntfs_gap(int fd, uint64_t size, uint32_t ss, uint64_t pos, GapCache *gc,
     uint64_t *limit, uint64_t *first, uint64_t *last)
 {
-	unsigned char b[512];
+	unsigned char b[512], bm[4096];
 	uint64_t unit, count, index;
 	unsigned len, i, best = 0, runlen = 0;
 
@@ -2969,14 +2969,20 @@ ntfs_gap(int fd, uint64_t size, uint32_t ss, uint64_t pos, GapCache *gc,
 		gc->state = -1;
 		if (pread_full(fd, b, sizeof b, 0) ||
 		    memcmp(b + 3, "NTFS    ", 8) || rd16(b + 11) != ss ||
-		    !b[13] || b[64] < 240)
+		    !b[13] || b[13] > 128 || (b[13] & (b[13] - 1)) != 0)
 			return;
 		unit = (uint64_t)ss * b[13];
-		record = 1ULL << (256 - b[64]);
+		if (b[64] >= 240)
+			record = 1ULL << (256 - b[64]);
+		else if (b[64] >= 1 && b[64] <= 16)
+			record = (uint64_t)b[64] * unit;
+		else
+			return;
 		mft = rd64(b + 48);
 		count = rd64(b + 40) / b[13];
 		if (count > size / unit || count > UINT32_MAX ||
 		    mft >= size / unit || record < sizeof b ||
+		    record > 65536 || 6 * record > size - mft * unit ||
 		    pread_full(fd, b, sizeof b, mft * unit + 6 * record) ||
 		    memcmp(b, "FILE", 4))
 			return;
@@ -3003,6 +3009,7 @@ ntfs_gap(int fd, uint64_t size, uint32_t ss, uint64_t pos, GapCache *gc,
 			for (i = 0; i < k; i++)
 				cluster |= (uint64_t)run[1 + l + i] << (8 * i);
 			if (cluster >= count || length > count - cluster ||
+			    length > UINT64_MAX / unit ||
 			    length * unit < (count + 7) / 8)
 				break;
 			gc->unit = unit;
@@ -3017,21 +3024,23 @@ ntfs_gap(int fd, uint64_t size, uint32_t ss, uint64_t pos, GapCache *gc,
 	/* $MFTMirr can split the empty space in the middle. */
 	unit = gc->unit;
 	count = gc->ntfs_count;
+	if (pos % (8 * unit) != 0)
+		return;
 	index = pos / (8 * unit);
 	if (index >= count / 8)
 		return;
 	len = (unsigned)(count / 8 - index);
-	if (len > sizeof b)
-		len = sizeof b;
-	if (pread_full(fd, b, len, gc->ntfs_bm_cl * unit + index))
+	if (len > sizeof bm)
+		len = sizeof bm;
+	if (pread_full(fd, bm, len, gc->ntfs_bm_cl * unit + index))
 		return;
-	*limit = pos + len * 8 * unit;
+	*limit = pos + (uint64_t)len * 8 * unit;
 	for (i = 0; i < len; i++) {
-		runlen = b[i] ? 0 : runlen + 1;
+		runlen = bm[i] ? 0 : runlen + 1;
 		if (runlen > best) {
 			best = runlen;
-			*last = pos + (i + 1) * 8 * unit;
-			*first = *last - best * 8 * unit;
+			*last = pos + (uint64_t)(i + 1) * 8 * unit;
+			*first = *last - (uint64_t)best * 8 * unit;
 		}
 	}
 }
@@ -3473,8 +3482,8 @@ pm_format_staged(const char *path, const PmPartition *part, const char *fs,
 	if (guard && guard(data, err, errlen))
 		goto done;
 	rc = copy_temp_to_image(fs_tmp, path, (!guard || is_raw) ? offset : 0,
-	    size, ntfs || is_ext || is_fat, guard != NULL,
-	    is_staged_type ? fs : NULL, ss, err, errlen);
+	    size, is_ext || is_fat, guard != NULL,
+	    (is_staged_type || ntfs) ? fs : NULL, ss, err, errlen);
 done:
 	unlink(fs_tmp);
 	if (has_empty)
