@@ -129,6 +129,24 @@ main(void)
 		    "RESIZE FAT: no compatible block partition device for "
 		    "/dev/rsd1i") != 0)
 			return 17;
+		snprintf(left_msg, sizeof left_msg,
+		    "SHRINK FFS: /tmp nie może być jedynym miejscem kopii "
+		    "odzyskiwania; wybierz trwały katalog poza /tmp");
+		pm_tr_buffer(left_msg, sizeof left_msg);
+		if (strcmp(left_msg,
+		    "SHRINK FFS: /tmp cannot be the sole recovery backup "
+		    "location; choose a persistent directory outside /tmp") != 0)
+			return 18;
+		snprintf(left_msg, sizeof left_msg,
+		    "SHRINK FFS nie powiódł się (EIO); stan: newfs; "
+		    "brak automatycznego cofania — zweryfikowana kopia dump "
+		    "zachowana w /var/tmp/backup.dump");
+		pm_tr_buffer(left_msg, sizeof left_msg);
+		if (strcmp(left_msg,
+		    "SHRINK FFS failed (EIO); state: newfs; no automatic "
+		    "rollback — verified dump copy preserved in "
+		    "/var/tmp/backup.dump") != 0)
+			return 19;
 	}
 	if (pm_language_save(PM_LANG_PL) != 0)
 		return 4;

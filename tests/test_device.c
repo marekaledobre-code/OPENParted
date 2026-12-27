@@ -13,6 +13,7 @@
 
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 
 #include <errno.h>
@@ -335,6 +336,456 @@ identity_tests(void)
 		    &ltotal) != 0,
 		    "brak geometrii w tekscie jest wykrywany");
 	}
+}
+
+
+static int
+write_small_file(const char *path, const char *data, mode_t mode)
+{
+	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, mode);
+	size_t len = strlen(data);
+
+	if (fd < 0)
+		return -1;
+	if (len > 0 && write(fd, data, len) != (ssize_t)len) {
+		close(fd);
+		return -1;
+	}
+	close(fd);
+	return chmod(path, mode);
+}
+
+static void
+populate_sample_tree(const char *root, int corrupt_byte, int bad_mode,
+    int bad_symlink, int break_hardlink, int bad_mtime, int bad_flag,
+    int drop_file)
+{
+	char p1[512], p2[512], p3[512], p4[512], p5[512], p6[512];
+	struct timespec ts[2];
+
+	snprintf(p1, sizeof p1, "%s/sub", root);
+	mkdir(p1, 0750);
+	snprintf(p2, sizeof p2, "%s/sub/a.txt", root);
+	write_small_file(p2, corrupt_byte ? "hello-openparted!" : "hello-openparted.",
+	    bad_mode ? 0600 : 0640);
+	snprintf(p3, sizeof p3, "%s/empty", root);
+	if (!drop_file)
+		write_small_file(p3, "", 0644);
+	snprintf(p4, sizeof p4, "%s/hl1", root);
+	snprintf(p5, sizeof p5, "%s/hl2", root);
+	write_small_file(p4, "shared-hardlink-data", 0644);
+	if (break_hardlink)
+		write_small_file(p5, "shared-hardlink-data", 0644);
+	else
+		(void)link(p4, p5);
+	snprintf(p6, sizeof p6, "%s/sym", root);
+	(void)symlink(bad_symlink ? "sub/wrong.txt" : "sub/a.txt", p6);
+
+	ts[0].tv_sec = 1700000000;
+	ts[0].tv_nsec = 0;
+	ts[1].tv_sec = bad_mtime ? 1700000123 : 1700000000;
+	ts[1].tv_nsec = 0;
+	(void)utimensat(AT_FDCWD, p2, ts, 0);
+	ts[1].tv_sec = 1700000000;
+	if (!drop_file)
+		(void)utimensat(AT_FDCWD, p3, ts, 0);
+	(void)utimensat(AT_FDCWD, p4, ts, 0);
+	if (break_hardlink)
+		(void)utimensat(AT_FDCWD, p5, ts, 0);
+	(void)utimensat(AT_FDCWD, p6, ts, AT_SYMLINK_NOFOLLOW);
+	(void)utimensat(AT_FDCWD, p1, ts, 0);
+	if (bad_flag)
+		(void)chflags(p4, UF_NODUMP);
+}
+
+static void
+cleanup_sample_tree(const char *root)
+{
+	char p[512];
+
+	snprintf(p, sizeof p, "%s/hl1", root);
+	(void)chflags(p, 0);
+	(void)unlink(p);
+	snprintf(p, sizeof p, "%s/hl2", root);
+	(void)unlink(p);
+	snprintf(p, sizeof p, "%s/sym", root);
+	(void)unlink(p);
+	snprintf(p, sizeof p, "%s/empty", root);
+	(void)unlink(p);
+	snprintf(p, sizeof p, "%s/sub/a.txt", root);
+	(void)unlink(p);
+	snprintf(p, sizeof p, "%s/sub", root);
+	(void)rmdir(p);
+}
+
+struct SimFfsState {
+	const char *fail_at;
+	int restore_warn_on_ok;
+	int corrupt_after_restore;
+	int bad_after_size;
+	int saw_restore_no_y;
+	int umount_calls;
+	char last_mnt[512];
+};
+
+static int
+sim_run_tool(char *const argv[], const char *cwd, char *out, size_t outlen,
+    char *err, size_t errlen, void *vctx)
+{
+	struct SimFfsState *st = vctx;
+	const char *tool = argv[0];
+
+	if (out != NULL && outlen > 0)
+		out[0] = '\0';
+	if (strcmp(tool, "/sbin/mount") == 0) {
+		const char *mnt = argv[1][1] == 'r' ? argv[5] : argv[4];
+		strlcpy(st->last_mnt, mnt, sizeof st->last_mnt);
+		if (st->fail_at != NULL && strcmp(st->fail_at, "mount") == 0) {
+			snprintf(err, errlen, "symulowany błąd mount");
+			return -1;
+		}
+		if (argv[1][1] == 'r') {
+			/* RO mount: before_snap (first) or after_snap (second) */
+			cleanup_sample_tree(mnt);
+			populate_sample_tree(mnt,
+			    st->umount_calls > 0 && st->corrupt_after_restore,
+			    0, 0, 0, 0, 0, 0);
+		}
+		return 0;
+	}
+	if (strcmp(tool, "/sbin/umount") == 0) {
+		st->umount_calls++;
+		cleanup_sample_tree(argv[1]);
+		return 0;
+	}
+	if (strcmp(tool, "/sbin/dump") == 0) {
+		if (st->fail_at != NULL && strcmp(st->fail_at, "dump") == 0) {
+			snprintf(err, errlen, "symulowany błąd dump (EIO)");
+			return -1;
+		}
+		return write_small_file(argv[4], "SIMULATED-FFS-DUMP-STREAM-V1",
+		    0600);
+	}
+	if (strcmp(tool, "/sbin/restore") == 0 && strcmp(argv[1], "-t") == 0) {
+		if (st->fail_at != NULL && strcmp(st->fail_at, "restore_t") == 0) {
+			snprintf(err, errlen, "symulowany uszkodzony dump (restore -t)");
+			return -1;
+		}
+		return 0;
+	}
+	if (strcmp(tool, "/sbin/newfs") == 0) {
+		if (st->fail_at != NULL && strcmp(st->fail_at, "newfs") == 0) {
+			snprintf(err, errlen, "symulowany błąd newfs (ENOSPC)");
+			return -1;
+		}
+		return 0;
+	}
+	if (strcmp(tool, "/sbin/restore") == 0 && strcmp(argv[1], "-r") == 0) {
+		int k, has_y = 0;
+
+		for (k = 1; argv[k] != NULL; k++)
+			if (strcmp(argv[k], "-y") == 0)
+				has_y = 1;
+		if (!has_y)
+			st->saw_restore_no_y = 1;
+		if (st->fail_at != NULL && strcmp(st->fail_at, "restore") == 0) {
+			snprintf(err, errlen, "symulowany błąd restore (bad block)");
+			return -1;
+		}
+		if (st->restore_warn_on_ok && out != NULL && outlen > 0)
+			strlcpy(out, "Tape read error while trying to resync\n",
+			    outlen);
+		if (cwd != NULL) {
+			char sym[560];
+			snprintf(sym, sizeof sym, "%s/restoresymtable", cwd);
+			(void)write_small_file(sym, "sym", 0600);
+		}
+		return 0;
+	}
+	if (strcmp(tool, "/sbin/fsck_ffs") == 0) {
+		if (st->fail_at != NULL && strcmp(st->fail_at, "fsck") == 0) {
+			snprintf(err, errlen, "symulowany błąd fsck_ffs -fn");
+			return -1;
+		}
+		return 0;
+	}
+	return 0;
+}
+
+static int
+sim_write_table(void *vctx, char *err, size_t errlen)
+{
+	struct SimFfsState *st = vctx;
+
+	if (st->fail_at != NULL && strcmp(st->fail_at, "table") == 0) {
+		snprintf(err, errlen, "symulowany błąd zapisu tablicy");
+		return -1;
+	}
+	return 0;
+}
+
+static int
+sim_measure_fs(uint64_t *after_bytes, void *vctx, char *err, size_t errlen)
+{
+	struct SimFfsState *st = vctx;
+	(void)err;
+	(void)errlen;
+
+	*after_bytes = st->bad_after_size ? (64ULL << 20) : (32ULL << 20);
+	return 0;
+}
+
+static int
+sim_verify_reload(void *vctx, char *err, size_t errlen)
+{
+	struct SimFfsState *st = vctx;
+
+	if (st->fail_at != NULL && strcmp(st->fail_at, "reload") == 0) {
+		snprintf(err, errlen, "symulowany błąd ponownego odczytu granic");
+		return -1;
+	}
+	return 0;
+}
+
+static void
+cleanup_preserved_dump(const char *dump_path)
+{
+	char dir[560], info[560];
+	char *slash;
+
+	if (dump_path == NULL || dump_path[0] == '\0')
+		return;
+	strlcpy(dir, dump_path, sizeof dir);
+	slash = strrchr(dir, '/');
+	if (slash == NULL)
+		return;
+	*slash = '\0';
+	snprintf(info, sizeof info, "%s/backup.info", dir);
+	(void)unlink(dump_path);
+	(void)unlink(info);
+	(void)rmdir(dir);
+}
+
+static void
+ffs_shrink_recovery_tests(void)
+{
+	char err[512] = "", preserved[560] = "";
+	uint64_t avail = 0;
+	int same_disk = 0;
+	char d1[] = "/var/tmp/pm-ffs-t1.XXXXXX";
+	char d2[] = "/var/tmp/pm-ffs-t2.XXXXXX";
+	PmFfsTree t1, t2;
+	struct stat st;
+	struct SimFfsState sim;
+	PmFfsShrinkHooks hooks;
+
+	/* 1. Walidacja trwałego katalogu kopii (zakaz /tmp i pustego) */
+	check(pm_ffs_shrink_validate_backup_dir("", NULL, NULL, 1024, &avail,
+	    &same_disk, err, sizeof err) != 0,
+	    "ffs-rec: odrzucono pusty katalog kopii (brak fallbacku na /tmp)");
+	check(pm_ffs_shrink_validate_backup_dir("/tmp", NULL, NULL, 1024,
+	    &avail, &same_disk, err, sizeof err) != 0,
+	    "ffs-rec: odrzucono /tmp jako jedyne miejsce kopii");
+	check(pm_ffs_shrink_validate_backup_dir("/tmp/sub", NULL, NULL, 1024,
+	    &avail, &same_disk, err, sizeof err) != 0,
+	    "ffs-rec: odrzucono podkatalog /tmp/sub");
+	check(pm_ffs_shrink_validate_backup_dir("/var/tmp", NULL, NULL,
+	    UINT64_MAX / 2, &avail, &same_disk, err, sizeof err) != 0,
+	    "ffs-rec: brak miejsca zatrzymuje operację przed zmianami");
+	check(pm_ffs_shrink_validate_backup_dir("/var/tmp", NULL, NULL,
+	    1024, &avail, &same_disk, err, sizeof err) == 0 && avail >= 1024,
+	    "ffs-rec: trwały katalog /var/tmp zaakceptowany");
+
+	/* 2. Weryfikacja drzewa SHA-256 i pełnych metadanych */
+	check(mkdtemp(d1) != NULL && mkdtemp(d2) != NULL,
+	    "ffs-rec: utworzono katalogi testowe drzewa");
+	populate_sample_tree(d1, 0, 0, 0, 0, 0, 0, 0);
+	populate_sample_tree(d2, 0, 0, 0, 0, 0, 0, 0);
+	check(pm_ffs_tree_snapshot(d1, &t1, err, sizeof err) == 0 &&
+	    pm_ffs_tree_snapshot(d2, &t2, err, sizeof err) == 0 &&
+	    pm_ffs_tree_compare(&t1, &t2, err, sizeof err) == 0,
+	    "ffs-rec: identyczne drzewa (SHA-256, uprawnienia, linki, mtime) PASS");
+	pm_ffs_tree_free(&t2);
+
+	/* 1-byte content mutation -> SHA-256 mismatch */
+	cleanup_sample_tree(d2);
+	populate_sample_tree(d2, 1, 0, 0, 0, 0, 0, 0);
+	check(pm_ffs_tree_snapshot(d2, &t2, err, sizeof err) == 0 &&
+	    pm_ffs_tree_compare(&t1, &t2, err, sizeof err) != 0 &&
+	    strstr(err, "SHA-256") != NULL,
+	    "ffs-rec: wykryto zmianę 1 bajtu przez SHA-256");
+	pm_ffs_tree_free(&t2);
+
+	/* mode mismatch */
+	cleanup_sample_tree(d2);
+	populate_sample_tree(d2, 0, 1, 0, 0, 0, 0, 0);
+	check(pm_ffs_tree_snapshot(d2, &t2, err, sizeof err) == 0 &&
+	    pm_ffs_tree_compare(&t1, &t2, err, sizeof err) != 0,
+	    "ffs-rec: wykryto niezgodne uprawnienia");
+	pm_ffs_tree_free(&t2);
+
+	/* symlink target mismatch */
+	cleanup_sample_tree(d2);
+	populate_sample_tree(d2, 0, 0, 1, 0, 0, 0, 0);
+	check(pm_ffs_tree_snapshot(d2, &t2, err, sizeof err) == 0 &&
+	    pm_ffs_tree_compare(&t1, &t2, err, sizeof err) != 0,
+	    "ffs-rec: wykryto niezgodny cel symlinku");
+	pm_ffs_tree_free(&t2);
+
+	/* broken hardlink topology */
+	cleanup_sample_tree(d2);
+	populate_sample_tree(d2, 0, 0, 0, 1, 0, 0, 0);
+	check(pm_ffs_tree_snapshot(d2, &t2, err, sizeof err) == 0 &&
+	    pm_ffs_tree_compare(&t1, &t2, err, sizeof err) != 0,
+	    "ffs-rec: wykryto zerwane dowiązanie twarde");
+	pm_ffs_tree_free(&t2);
+
+	/* mtime mismatch */
+	cleanup_sample_tree(d2);
+	populate_sample_tree(d2, 0, 0, 0, 0, 1, 0, 0);
+	check(pm_ffs_tree_snapshot(d2, &t2, err, sizeof err) == 0 &&
+	    pm_ffs_tree_compare(&t1, &t2, err, sizeof err) != 0,
+	    "ffs-rec: wykryto niezgodny mtime");
+	pm_ffs_tree_free(&t2);
+
+	/* BSD chflags mismatch */
+	cleanup_sample_tree(d2);
+	populate_sample_tree(d2, 0, 0, 0, 0, 0, 1, 0);
+	check(pm_ffs_tree_snapshot(d2, &t2, err, sizeof err) == 0 &&
+	    pm_ffs_tree_compare(&t1, &t2, err, sizeof err) != 0,
+	    "ffs-rec: wykryto niezgodne flagi BSD (chflags)");
+	pm_ffs_tree_free(&t2);
+
+	/* missing file */
+	cleanup_sample_tree(d2);
+	populate_sample_tree(d2, 0, 0, 0, 0, 0, 0, 1);
+	check(pm_ffs_tree_snapshot(d2, &t2, err, sizeof err) == 0 &&
+	    pm_ffs_tree_compare(&t1, &t2, err, sizeof err) != 0,
+	    "ffs-rec: wykryto brakujący plik");
+	pm_ffs_tree_free(&t2);
+	pm_ffs_tree_free(&t1);
+	cleanup_sample_tree(d1);
+	cleanup_sample_tree(d2);
+	(void)rmdir(d1);
+	(void)rmdir(d2);
+
+	/* 3. Symulowane awarie na kolejnych etapach SHRINK FFS */
+	hooks.run_tool = sim_run_tool;
+	hooks.write_table = sim_write_table;
+	hooks.measure_fs = sim_measure_fs;
+	hooks.verify_reload = sim_verify_reload;
+	hooks.ctx = &sim;
+
+	/* 3a. Błąd dump (przed zmianami destrukcyjnymi) */
+	memset(&sim, 0, sizeof sim);
+	sim.fail_at = "dump";
+	check(pm_ffs_shrink_run_simulated("/var/tmp", "/dev/rsd9a", "/dev/sd9a",
+	    1, 64ULL << 20, 32ULL << 20, 4ULL << 20, &hooks, preserved,
+	    sizeof preserved, err, sizeof err) != 0 && preserved[0] == '\0',
+	    "ffs-sim: błąd dump zatrzymuje przed zmianami bez osieroconej kopii");
+
+	/* 3b. Błąd weryfikacji dump (restore -t) */
+	memset(&sim, 0, sizeof sim);
+	sim.fail_at = "restore_t";
+	check(pm_ffs_shrink_run_simulated("/var/tmp", "/dev/rsd9a", "/dev/sd9a",
+	    1, 64ULL << 20, 32ULL << 20, 4ULL << 20, &hooks, preserved,
+	    sizeof preserved, err, sizeof err) != 0 && preserved[0] == '\0',
+	    "ffs-sim: błąd restore -t zatrzymuje przed zmianami");
+
+	/* 3c. Błąd zapisu tablicy po dump -> kopia zachowana, brak fikcyjnego rollbacku */
+	memset(&sim, 0, sizeof sim);
+	sim.fail_at = "table";
+	check(pm_ffs_shrink_run_simulated("/var/tmp", "/dev/rsd9a", "/dev/sd9a",
+	    1, 64ULL << 20, 32ULL << 20, 4ULL << 20, &hooks, preserved,
+	    sizeof preserved, err, sizeof err) != 0 &&
+	    preserved[0] != '\0' && stat(preserved, &st) == 0 &&
+	    strstr(err, preserved) != NULL &&
+	    strstr(err, "brak automatycznego cofania") != NULL,
+	    "ffs-sim: błąd zapisu tablicy zachowuje dump i podaje dokładną ścieżkę");
+	cleanup_preserved_dump(preserved);
+
+	/* 3d. Błąd newfs -> kopia zachowana */
+	memset(&sim, 0, sizeof sim);
+	sim.fail_at = "newfs";
+	check(pm_ffs_shrink_run_simulated("/var/tmp", "/dev/rsd9a", "/dev/sd9a",
+	    1, 64ULL << 20, 32ULL << 20, 4ULL << 20, &hooks, preserved,
+	    sizeof preserved, err, sizeof err) != 0 &&
+	    preserved[0] != '\0' && stat(preserved, &st) == 0 &&
+	    strstr(err, preserved) != NULL,
+	    "ffs-sim: błąd newfs zachowuje kopię dump");
+	cleanup_preserved_dump(preserved);
+
+	/* 3e. Błąd restore (bez -y) -> kopia zachowana, mnt odmontowany */
+	memset(&sim, 0, sizeof sim);
+	sim.fail_at = "restore";
+	check(pm_ffs_shrink_run_simulated("/var/tmp", "/dev/rsd9a", "/dev/sd9a",
+	    1, 64ULL << 20, 32ULL << 20, 4ULL << 20, &hooks, preserved,
+	    sizeof preserved, err, sizeof err) != 0 &&
+	    sim.saw_restore_no_y == 1 && sim.umount_calls >= 2 &&
+	    preserved[0] != '\0' && stat(preserved, &st) == 0 &&
+	    strstr(err, preserved) != NULL,
+	    "ffs-sim: restore bez -y przy błędzie zachowuje dump i odmontowuje mnt");
+	cleanup_preserved_dump(preserved);
+
+	/* 3f. Ostrzeżenie błędu odczytu z restore mimo kodu wyjścia 0 */
+	memset(&sim, 0, sizeof sim);
+	sim.restore_warn_on_ok = 1;
+	check(pm_ffs_shrink_run_simulated("/var/tmp", "/dev/rsd9a", "/dev/sd9a",
+	    1, 64ULL << 20, 32ULL << 20, 4ULL << 20, &hooks, preserved,
+	    sizeof preserved, err, sizeof err) != 0 &&
+	    preserved[0] != '\0' && stat(preserved, &st) == 0 &&
+	    strstr(err, preserved) != NULL,
+	    "ffs-sim: ostrzeżenie read error w restore (exit 0) odrzucone i dump zachowany");
+	cleanup_preserved_dump(preserved);
+
+	/* 3g. Błąd niezależnego fsck_ffs -fn -> kopia zachowana */
+	memset(&sim, 0, sizeof sim);
+	sim.fail_at = "fsck";
+	check(pm_ffs_shrink_run_simulated("/var/tmp", "/dev/rsd9a", "/dev/sd9a",
+	    1, 64ULL << 20, 32ULL << 20, 4ULL << 20, &hooks, preserved,
+	    sizeof preserved, err, sizeof err) != 0 &&
+	    preserved[0] != '\0' && stat(preserved, &st) == 0,
+	    "ffs-sim: błąd fsck_ffs -fn zachowuje kopię dump");
+	cleanup_preserved_dump(preserved);
+
+	/* 3h. Zły rozmiar FFS po restore -> kopia zachowana */
+	memset(&sim, 0, sizeof sim);
+	sim.bad_after_size = 1;
+	check(pm_ffs_shrink_run_simulated("/var/tmp", "/dev/rsd9a", "/dev/sd9a",
+	    1, 64ULL << 20, 32ULL << 20, 4ULL << 20, &hooks, preserved,
+	    sizeof preserved, err, sizeof err) != 0 &&
+	    preserved[0] != '\0' && stat(preserved, &st) == 0,
+	    "ffs-sim: błędny rozmiar FFS po restore zachowuje kopię dump");
+	cleanup_preserved_dump(preserved);
+
+	/* 3i. Uszkodzony plik po restore -> wykryty SHA-256 i kopia zachowana */
+	memset(&sim, 0, sizeof sim);
+	sim.corrupt_after_restore = 1;
+	check(pm_ffs_shrink_run_simulated("/var/tmp", "/dev/rsd9a", "/dev/sd9a",
+	    1, 64ULL << 20, 32ULL << 20, 4ULL << 20, &hooks, preserved,
+	    sizeof preserved, err, sizeof err) != 0 &&
+	    strstr(err, "SHA-256") != NULL &&
+	    preserved[0] != '\0' && stat(preserved, &st) == 0,
+	    "ffs-sim: niezgodny SHA-256 po restore zachowuje kopię dump");
+	cleanup_preserved_dump(preserved);
+
+	/* 3j. Błąd końcowej weryfikacji granic (reload) -> kopia nadal zachowana */
+	memset(&sim, 0, sizeof sim);
+	sim.fail_at = "reload";
+	check(pm_ffs_shrink_run_simulated("/var/tmp", "/dev/rsd9a", "/dev/sd9a",
+	    1, 64ULL << 20, 32ULL << 20, 4ULL << 20, &hooks, preserved,
+	    sizeof preserved, err, sizeof err) != 0 &&
+	    preserved[0] != '\0' && stat(preserved, &st) == 0,
+	    "ffs-sim: błąd weryfikacji granic (reload) zachowuje kopię dump");
+	cleanup_preserved_dump(preserved);
+
+	/* 3k. Pełny sukces -> dopiero wtedy dump jest usuwany */
+	memset(&sim, 0, sizeof sim);
+	check(pm_ffs_shrink_run_simulated("/var/tmp", "/dev/rsd9a", "/dev/sd9a",
+	    1, 64ULL << 20, 32ULL << 20, 4ULL << 20, &hooks, preserved,
+	    sizeof preserved, err, sizeof err) == 0 &&
+	    sim.saw_restore_no_y == 1 && preserved[0] == '\0',
+	    "ffs-sim: pełny sukces usuwa kopię dump dopiero po weryfikacji SHA-256/fsck/reload");
 }
 
 int
@@ -746,6 +1197,7 @@ main(void)
 
 	check_pqi_letters();
 	identity_tests();
+	ffs_shrink_recovery_tests();
 
 	pm_disk_free(&disk);
 	unlink(path);

@@ -20,6 +20,7 @@
 #include "pm_types.h"
 #include "pm_theme.h"
 
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -4873,26 +4874,45 @@ pick_default_ffs_backup_dir(const PmDisk *disk, const PmPartition *part,
     char *out, size_t outlen)
 {
 	const char *home = getenv("HOME");
-	const char *cands[3];
+	const char *cands[2];
 	size_t nc = 0, i;
 	uint64_t best_avail = 0;
+	int best_separate = 0;
 	char best[PM_TEXT_LEN] = "";
 
 	if (home != NULL && home[0] == '/')
 		cands[nc++] = home;
 	cands[nc++] = "/var/tmp";
-	cands[nc++] = "/tmp";
 	for (i = 0; i < nc; i++) {
 		uint64_t avail = 0;
+		int same_disk = 0, separate;
 		char err[128];
 
 		if (access(cands[i], W_OK | X_OK) != 0)
 			continue;
-		if (pm_backup_dir_validate(cands[i], disk, part, &avail,
-		    err, sizeof err) != 0)
-			continue;
-		if (best[0] == '\0' || avail > best_avail) {
+		{
+			struct statfs sfs;
+			char bdisk[PM_NAME_LEN], blet[4];
+
+			if (pm_backup_dir_validate(cands[i], disk, part, &avail,
+			    err, sizeof err) != 0)
+				continue;
+			if (statfs(cands[i], &sfs) != 0 ||
+			    strcasecmp(sfs.f_fstypename, "mfs") == 0 ||
+			    strcasecmp(sfs.f_fstypename, "tmpfs") == 0)
+				continue;
+			if (disk != NULL && disk->name[0] != '\0' &&
+			    strncmp(sfs.f_mntfromname, "/dev/", 5) == 0 &&
+			    pm_dev_to_disk(sfs.f_mntfromname, bdisk,
+			    sizeof bdisk, blet, sizeof blet) == 0 &&
+			    strcmp(bdisk, disk->name) == 0)
+				same_disk = 1;
+		}
+		separate = !same_disk;
+		if (best[0] == '\0' || (separate && !best_separate) ||
+		    (separate == best_separate && avail > best_avail)) {
 			best_avail = avail;
+			best_separate = separate;
 			snprintf(best, sizeof best, "%s", cands[i]);
 		}
 	}
