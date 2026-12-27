@@ -35,10 +35,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #define TOOL_OUT_SIZE (256 * 1024)
-#define TOOL_TIMEOUT_MS 1800000
+#define TOOL_READONLY_TIMEOUT_MS 1800000
+#define TOOL_HEARTBEAT_MS 5000
+#define TOOL_STALL_WARN_SEC 300
 
 /* Stan raportu dla GUI. Backend jest jednoprocesowy, więc proste pola
  * statyczne wystarczają; są resetowane na początku pm_device_apply(). */
@@ -63,17 +66,84 @@ device_format_progress(unsigned stage, unsigned percent, void *arg)
 	fflush(stderr);
 }
 
-static int
-run_tool_cwd(char *const argv[], const char *cwd, char *out, size_t outlen,
-    int keep_tail, int *exit_status)
+static uint64_t
+monotonic_ms(void)
 {
-	int pipefd[2], status, timed_out = 0, read_error = 0, wrapped = 0;
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+		return 0;
+	return (uint64_t)ts.tv_sec * 1000ULL +
+	    (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static int
+tool_is_readonly_argv(char *const argv[])
+{
+	const char *base;
+	size_t i;
+
+	if (argv == NULL || argv[0] == NULL)
+		return 0;
+	base = strrchr(argv[0], '/');
+	base = base != NULL ? base + 1 : argv[0];
+	if (strcmp(base, "fdisk") == 0 || strcmp(base, "disklabel") == 0)
+		return 1;
+	if (strcmp(base, "fsck_ffs") == 0) {
+		for (i = 1; argv[i] != NULL; i++) {
+			if (strcmp(argv[i], "-fn") == 0 ||
+			    strcmp(argv[i], "-n") == 0)
+				return 1;
+		}
+		return 0;
+	}
+	if (strcmp(base, "restore") == 0) {
+		for (i = 1; argv[i] != NULL; i++) {
+			if (strcmp(argv[i], "-t") == 0)
+				return 1;
+		}
+		return 0;
+	}
+	if (strcmp(base, "mount") == 0) {
+		for (i = 1; argv[i] != NULL; i++) {
+			if (strcmp(argv[i], "-r") == 0)
+				return 1;
+		}
+		return 0;
+	}
+	return 0;
+}
+
+/*
+ * Uruchomienie narzędzia z rozróżnieniem operacji odczytu i modyfikujących:
+ *   - PM_TOOL_READONLY: ograniczony czas bezczynności (SIGTERM + krótka
+ *     zwłoka przed SIGKILL); bezpieczne przerwanie operacji bez zapisu.
+ *   - PM_TOOL_MODIFYING: NIGDY nie wysyła automatycznego SIGKILL przy braku
+ *     wyjścia stdout/stderr (długi zapis / newfs / dump / restore / growfs
+ *     może być cichy przez długi czas). Zamiast tego okresowo sprawdza
+ *     waitpid(WNOHANG) i raportuje rzeczywisty upływ czasu oraz etap
+ *     (PMHEARTBEAT), bez fikcyjnego postępu procentowego.
+ */
+int
+pm_device_run_tool_ex(char *const argv[], const char *cwd, PmToolClass tclass,
+    int timeout_ms, int heartbeat_ms, char *out, size_t outlen, int keep_tail,
+    int *exit_status)
+{
+	int pipefd[2], status = 0, timed_out = 0, read_error = 0, wrapped = 0;
+	int reaped = 0, hb_ms;
 	pid_t pid;
 	size_t used = 0, ring_cap = outlen > 1 ? outlen - 1 : 0;
+	uint64_t start_ms, last_io_ms, last_warn_sec = 0;
+	const char *tbase;
 
 	*exit_status = -128;
 	if (outlen > 0)
 		out[0] = '\0';
+	if (argv == NULL || argv[0] == NULL)
+		return -1;
+	tbase = strrchr(argv[0], '/');
+	tbase = tbase != NULL ? tbase + 1 : argv[0];
+	hb_ms = heartbeat_ms > 0 ? heartbeat_ms : TOOL_HEARTBEAT_MS;
 	if (pipe(pipefd) != 0)
 		return -1;
 	pid = fork();
@@ -105,19 +175,72 @@ run_tool_cwd(char *const argv[], const char *cwd, char *out, size_t outlen,
 		_exit(127);
 	}
 	close(pipefd[1]);
+	start_ms = last_io_ms = monotonic_ms();
 	for (;;) {
 		struct pollfd pfd = { .fd = pipefd[0], .events = POLLIN };
 		char drain[4096];
-		int pr = poll(&pfd, 1, TOOL_TIMEOUT_MS);
+		int wait_ms = hb_ms, pr;
 		ssize_t n;
 
+		if (tclass == PM_TOOL_READONLY && timeout_ms > 0) {
+			uint64_t now_ms = monotonic_ms();
+			uint64_t quiet_ms = now_ms >= last_io_ms ?
+			    now_ms - last_io_ms : 0;
+
+			if (quiet_ms >= (uint64_t)timeout_ms) {
+				timed_out = 1;
+				break;
+			}
+			if ((uint64_t)timeout_ms - quiet_ms < (uint64_t)wait_ms)
+				wait_ms = (int)((uint64_t)timeout_ms - quiet_ms);
+		}
+		pr = poll(&pfd, 1, wait_ms);
 		if (pr < 0 && errno == EINTR)
 			continue;
-		if (pr <= 0) {
-			timed_out = pr == 0;
-			read_error = pr < 0;
+		if (pr < 0) {
+			read_error = 1;
 			break;
 		}
+		if (pr == 0) {
+			uint64_t now_ms = monotonic_ms();
+			uint64_t elapsed_sec = now_ms >= start_ms ?
+			    (now_ms - start_ms) / 1000ULL : 0;
+			uint64_t quiet_sec = now_ms >= last_io_ms ?
+			    (now_ms - last_io_ms) / 1000ULL : 0;
+			pid_t w = waitpid(pid, &status, WNOHANG);
+
+			if (w == pid) {
+				reaped = 1;
+				break;
+			}
+			if (tclass == PM_TOOL_READONLY) {
+				if (timeout_ms > 0 && now_ms >= last_io_ms &&
+				    now_ms - last_io_ms >= (uint64_t)timeout_ms) {
+					timed_out = 1;
+					break;
+				}
+			} else {
+				if (quiet_sec >= TOOL_STALL_WARN_SEC &&
+				    quiet_sec >= last_warn_sec + TOOL_STALL_WARN_SEC) {
+					last_warn_sec = quiet_sec;
+					fprintf(stderr,
+					    "PMHEARTBEAT %llu %s %s (brak wyjścia przez %llu s; aktywna operacja nie jest zabijana automatycznie)\n",
+					    (unsigned long long)elapsed_sec,
+					    tbase,
+					    apply_stage[0] ? apply_stage : "operacja",
+					    (unsigned long long)quiet_sec);
+				} else {
+					fprintf(stderr, "PMHEARTBEAT %llu %s %s\n",
+					    (unsigned long long)elapsed_sec,
+					    tbase,
+					    apply_stage[0] ? apply_stage : "operacja");
+				}
+				fflush(stderr);
+			}
+			continue;
+		}
+		last_io_ms = monotonic_ms();
+		last_warn_sec = 0;
 		if (keep_tail && ring_cap > 0) {
 			n = read(pipefd[0], drain, sizeof drain);
 			if (n < 0 && errno == EINTR)
@@ -177,13 +300,31 @@ run_tool_cwd(char *const argv[], const char *cwd, char *out, size_t outlen,
 		out[used] = '\0';
 	}
 	close(pipefd[0]);
-	if (timed_out || read_error)
-		(void)kill(pid, SIGKILL);
-	while (waitpid(pid, &status, 0) < 0) {
+	if (!reaped && timed_out && tclass == PM_TOOL_READONLY) {
+		int k;
+
+		(void)kill(pid, SIGTERM);
+		for (k = 0; k < 10; k++) {
+			if (waitpid(pid, &status, WNOHANG) == pid) {
+				reaped = 1;
+				break;
+			}
+			(void)poll(NULL, 0, 50);
+		}
+		if (!reaped)
+			(void)kill(pid, SIGKILL);
+	} else if (!reaped && read_error && tclass == PM_TOOL_READONLY) {
+		(void)kill(pid, SIGTERM);
+	}
+	while (!reaped && waitpid(pid, &status, 0) < 0) {
 		if (errno != EINTR)
 			return -1;
 	}
-	if (timed_out || read_error)
+	if (timed_out) {
+		errno = ETIMEDOUT;
+		return -1;
+	}
+	if (read_error && tclass == PM_TOOL_READONLY)
 		return -1;
 	if (WIFEXITED(status))
 		*exit_status = WEXITSTATUS(status);
@@ -195,9 +336,23 @@ run_tool_cwd(char *const argv[], const char *cwd, char *out, size_t outlen,
 }
 
 static int
+run_tool_cwd(char *const argv[], const char *cwd, char *out, size_t outlen,
+    int keep_tail, int *exit_status)
+{
+	PmToolClass tclass = tool_is_readonly_argv(argv) ?
+	    PM_TOOL_READONLY : PM_TOOL_MODIFYING;
+
+	return pm_device_run_tool_ex(argv, cwd, tclass,
+	    tclass == PM_TOOL_READONLY ? TOOL_READONLY_TIMEOUT_MS : 0,
+	    TOOL_HEARTBEAT_MS, out, outlen, keep_tail, exit_status);
+}
+
+static int
 run_tool(char *const argv[], char *out, size_t outlen, int *exit_status)
 {
-	return run_tool_cwd(argv, NULL, out, outlen, 0, exit_status);
+	return pm_device_run_tool_ex(argv, NULL, PM_TOOL_READONLY,
+	    TOOL_READONLY_TIMEOUT_MS, TOOL_HEARTBEAT_MS, out, outlen, 0,
+	    exit_status);
 }
 
 static void
@@ -1261,7 +1416,12 @@ run_tool_checked_out_cwd(char *const argv[], const char *cwd, char *cap_out,
 		return -1;
 	}
 	if (run_tool_cwd(argv, cwd, out, sizeof out, 1, &status) != 0) {
-		snprintf(err, errlen, "Nie można uruchomić %s", argv[0]);
+		if (errno == ETIMEDOUT)
+			snprintf(err, errlen,
+			    "%s: przekroczyło limit czasu (operacja odczytu)",
+			    argv[0]);
+		else
+			snprintf(err, errlen, "Nie można uruchomić %s", argv[0]);
 		return -1;
 	}
 	if (cap_out != NULL && cap_len > 0)

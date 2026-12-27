@@ -439,6 +439,7 @@
 	{ "Najpierw zapis większych granic i weryfikacja jądra.\n", "First, writing larger bounds and verifying the kernel.\n" },
 	{ "Narzędzie %s nie jest zaufanym plikiem roota", "The %s tool is not a root trusted file" },
 	{ "Narzędzie przekroczyło limit czasu", "The tool has timed out" },
+	{ "Narzędzie przekroczyło limit czasu (operacja odczytu)", "The tool has timed out (read-only operation)" },
 	{ "Narzędzie przerwane sygnałem %d", "The tool was killed by signal %d" },
 	{ "Narzędzie przerwane sygnałem %d: %s", "The tool was killed by signal %d: %s" },
 	{ "Narzędzie zakończyło się błędem: %.400s", "The tool ended with an error: %.400s" },

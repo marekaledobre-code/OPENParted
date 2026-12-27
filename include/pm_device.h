@@ -114,4 +114,15 @@ int pm_ffs_shrink_run_simulated(const char *bdir, const char *partpath,
     const PmFfsShrinkHooks *hooks, char *preserved_dump,
     size_t preserved_len, char *err, size_t errlen);
 
+typedef enum {
+	PM_TOOL_READONLY = 0,
+	PM_TOOL_MODIFYING = 1
+} PmToolClass;
+
+/* Uruchomienie narzędzia z rozróżnieniem operacji odczytu i modyfikujących
+ * (operacje modyfikujące nie są zabijane automatycznym SIGKILL po ciszy). */
+int pm_device_run_tool_ex(char *const argv[], const char *cwd,
+    PmToolClass tclass, int timeout_ms, int heartbeat_ms, char *out,
+    size_t outlen, int keep_tail, int *exit_status);
+
 #endif /* PM_DEVICE_H */

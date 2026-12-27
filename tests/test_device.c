@@ -788,6 +788,28 @@ ffs_shrink_recovery_tests(void)
 	    "ffs-sim: pełny sukces usuwa kopię dump dopiero po weryfikacji SHA-256/fsck/reload");
 }
 
+
+static void
+tool_timeout_policy_tests(void)
+{
+	char out[256];
+	int status = -128, rc;
+	char *sleep_long[] = { (char *)"/bin/sleep", (char *)"5", NULL };
+	char *sleep_short[] = { (char *)"/bin/sleep", (char *)"1", NULL };
+
+	/* 1. Operacja odczytu przekracza krótki limit i kończy się ETIMEDOUT */
+	rc = pm_device_run_tool_ex(sleep_long, NULL, PM_TOOL_READONLY, 250,
+	    100, out, sizeof out, 0, &status);
+	check(rc != 0 && errno == ETIMEDOUT,
+	    "timeout: operacja READONLY przerywana po przekroczeniu limitu czasu");
+
+	/* 2. Operacja modyfikująca NIE jest zabijana mimo ciszy > 200 ms */
+	rc = pm_device_run_tool_ex(sleep_short, NULL, PM_TOOL_MODIFYING, 200,
+	    250, out, sizeof out, 1, &status);
+	check(rc == 0 && status == 0,
+	    "timeout: operacja MODIFYING nie jest zabijana przy ciszy stdout i kończy się czysto");
+}
+
 int
 main(void)
 {
@@ -1198,6 +1220,7 @@ main(void)
 	check_pqi_letters();
 	identity_tests();
 	ffs_shrink_recovery_tests();
+	tool_timeout_policy_tests();
 
 	pm_disk_free(&disk);
 	unlink(path);

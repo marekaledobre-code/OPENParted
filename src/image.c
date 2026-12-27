@@ -2624,10 +2624,33 @@ format_tail_snippet(const char *ring, size_t ring_cap, size_t pos, int wrapped,
 }
 
 static int
+image_tool_is_readonly(char *const argv[])
+{
+	const char *base;
+	size_t i;
+
+	if (argv == NULL || argv[0] == NULL)
+		return 0;
+	base = strrchr(argv[0], '/');
+	base = base != NULL ? base + 1 : argv[0];
+	if (strcmp(base, "e2fsck") == 0 || strcmp(base, "fsck_freebsd") == 0 ||
+	    strcmp(base, "fsck_netbsd") == 0 || strcmp(base, "ntfsresize") == 0) {
+		for (i = 1; argv[i] != NULL; i++) {
+			if (strcmp(argv[i], "-n") == 0 ||
+			    strcmp(argv[i], "-fn") == 0)
+				return 1;
+		}
+	}
+	return 0;
+}
+
+static int
 run_tool_ex(char *const argv[], char *out, size_t outlen, char *err,
     size_t errlen)
 {
-	int pipefd[2], status, timed_out = 0, wrapped = 0;
+	int pipefd[2], status = 0, timed_out = 0, wrapped = 0, reaped = 0;
+	int readonly = image_tool_is_readonly(argv);
+	int quiet_ticks = 0;
 	pid_t pid;
 	char ring[2048];
 	size_t pos = 0;
@@ -2665,15 +2688,27 @@ run_tool_ex(char *const argv[], char *out, size_t outlen, char *err,
 	for (;;) {
 		struct pollfd pfd = { pipefd[0], POLLIN, 0 };
 		char chunk[4096];
-		int pr = poll(&pfd, 1, 1800000);
+		int pr = poll(&pfd, 1, 5000);
 		ssize_t n;
 
 		if (pr < 0 && errno == EINTR)
 			continue;
-		if (pr <= 0) {
-			timed_out = pr == 0;
+		if (pr < 0)
 			break;
+		if (pr == 0) {
+			if (waitpid(pid, &status, WNOHANG) == pid) {
+				reaped = 1;
+				break;
+			}
+			quiet_ticks++;
+			/* Nie zabijaj aktywnych operacji zapisu/migracji przy ciszy stdout. */
+			if (readonly && quiet_ticks >= 360) {
+				timed_out = 1;
+				break;
+			}
+			continue;
 		}
+		quiet_ticks = 0;
 		n = read(pipefd[0], chunk, sizeof chunk);
 		if (n < 0 && errno == EINTR)
 			continue;
@@ -2703,14 +2738,26 @@ run_tool_ex(char *const argv[], char *out, size_t outlen, char *err,
 		}
 	}
 	close(pipefd[0]);
-	if (timed_out) {
-		kill(pid, SIGKILL);
-		while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+	if (timed_out && !reaped) {
+		int k;
+
+		kill(pid, SIGTERM);
+		for (k = 0; k < 10; k++) {
+			if (waitpid(pid, &status, WNOHANG) == pid) {
+				reaped = 1;
+				break;
+			}
+			(void)poll(NULL, 0, 50);
+		}
+		if (!reaped)
+			kill(pid, SIGKILL);
+		while (!reaped && waitpid(pid, &status, 0) < 0 && errno == EINTR)
 			;
-		snprintf(err, errlen, "Narzędzie przekroczyło limit czasu");
+		snprintf(err, errlen,
+		    "Narzędzie przekroczyło limit czasu (operacja odczytu)");
 		return -1;
 	}
-	while (waitpid(pid, &status, 0) < 0) {
+	while (!reaped && waitpid(pid, &status, 0) < 0) {
 		if (errno == EINTR)
 			continue;
 		snprintf(err, errlen, "waitpid: %s", strerror(errno));
