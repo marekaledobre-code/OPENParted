@@ -1,117 +1,56 @@
-# Model bezpieczeństwa OPENParted
+# OPENParted Security Model (0.6.0-dev)
 
-Dokument opisuje zabezpieczenia po audycie oraz świadomie zaakceptowane
-ograniczenia. Nie zastępuje niezależnego audytu.
+*Polish version: [SECURITY.pl.md](SECURITY.pl.md)*
 
-## 1. Granice zaufania
+This document describes the privilege boundaries, integrity checks, memory-safety fixes, recovery guarantees, and accepted limitations of OPENParted `0.6.0-dev` on OpenBSD 8.0 amd64. It does not replace a formal independent security audit.
 
-- GUI działa jako zwykły użytkownik i nigdy nie otwiera urządzenia do zapisu.
-- Plan jest zapisywany w prywatnym katalogu (0700, plik 0600) i należy do
-  użytkownika wywołującego `doas`.
-- `pm-device-backend` działa jako root wyłącznie po autoryzacji `doas`;
-  weryfikuje właściciela i uprawnienia planu oraz katalogu przed odczytem.
-- `pm-priv-helper` jest opcjonalnym, wyłącznie czytającym pomocnikiem
-  (setgid `operator`); nie ma ścieżki zapisu.
-- Narzędzia systemowe uruchamiane są przez `execv` z jawną listą
-  argumentów, bez powłoki.
+## 1. Privilege Separation & Sandboxing
 
-## 2. Tożsamość nośnika (K-02)
+- **GUI (`openbsd-partition-manager`)**: runs as an unprivileged user and never opens block/character disk devices for writing. Protected by `pledge(2)` (with `inet` added only when `DISPLAY` uses TCP) and `unveil(2)`.
+- **Read-only helper (`pm-priv-helper`)**: optional `setgid operator` helper with no write path (`pledge("stdio rpath proc exec disklabel")`, no `wpath`/`cpath`). Invokes only root-owned `/sbin/disklabel` and `/sbin/fdisk` via `execve(2)` with a fixed `PATH` and `LC_ALL=C`.
+- **Privileged device backend (`pm-device-backend`)**: invoked only via `/usr/bin/doas` in a PTY (no password handling inside the backend, no `xterm`, no `system()`/`popen()`/`/bin/sh`). Validates plan directory ownership (`0700`) and file mode (`0600`) before reading, restricts filesystem access via `unveil(2)` (plan dir, validated backup dir, `/dev`, read-only system libs/tools), and runs under `pledge("stdio rpath wpath cpath proc exec disklabel")`.
+- **External tools**: executed strictly through `execve(2)` with fixed argument vectors and explicit environment (`LC_ALL=C`); tool binaries on device paths are verified with `lstat(2)` as regular root-owned files not writable by group/other.
 
-Plan zawiera 64-znakowy hash SHA-256 (`identity`) oraz źródło
-(`identity_source`):
+## 2. Medium Identity & Descriptor Binding (K-02)
 
-- `raw` — hash surowych sektorów: sektor 0 (MBR wraz z kodem rozruchowym
-  i sygnaturą), oba nagłówki GPT, obie tablice wpisów oraz sektory
-  disklabel znalezione pod początkami partycji. Liczony przez ten sam
-  kod w GUI (przez pomocnika), w backendzie i dla obrazów.
-- `model` — fallback, gdy surowy odczyt nie jest dostępny: hash schematu,
-  geometrii, DUID, GUID dysku i GUID partycji. Wymaga co najmniej jednego
-  trwałego identyfikatora; inaczej plan otrzymuje `none`.
-- `none` — nośnik niejednoznaczny. Backend odmawia zapisu.
+Every device plan carries a 64-hex-character SHA-256 identity (`identity`) and `identity_source`:
 
-Przed pierwszym zapisem backend:
+- `raw` — SHA-256 over raw sectors (sector 0 MBR, primary/backup GPT headers and entry tables, discovered OpenBSD disklabel sectors).
+- `model` — fallback when raw read is unavailable: hash of scheme, geometry, DUID, disk GUID, and partition GUIDs (requires at least one persistent ID; otherwise `none`).
+- `none` — ambiguous medium; writes are refused.
 
-1. Otwiera `/dev/r<dysk>c` **raz** (O_RDWR; w `--check` O_RDONLY).
-2. Sprawdza, że deskryptor jest urządzeniem znakowym i że `st_rdev`
-   odpowiada węzłowi sprawdzonemu przy walidacji planu.
-3. Ustala geometrię z tego deskryptora (GPT: `alternate_lba` + 1;
-   disklabel: `d_secperunit`; MBR bez etykiety: rozmiar z planu
-   potwierdzony odczytem ostatniego bajtu i brakiem danych za końcem)
-   i porównuje rozmiar sektora oraz liczbę sektorów z planem.
-4. Dla `raw` liczy tożsamość z tego deskryptora i porównuje z planem.
-   Dla `model` porównuje tożsamość modelu i potwierdza wystąpienie DUID
-   lub GUID dysku w surowych sektorach tego samego deskryptora.
-5. Ponownie sprawdza mounty, a następnie zapisuje **tym samym**
-   deskryptorem.
+Before the first write, `pm-device-backend`:
+1. Opens `/dev/r<disk>c` once (`O_RDWR` for `--apply`, `O_RDONLY` for `--check`) and verifies `S_ISCHR` and matching `st_rdev`.
+2. Derives medium geometry directly from the open descriptor (`descriptor_geometry()`, reading GPT/disklabel/sector bounds without `ioctl(DIOCGDINFO)`, which is incompatible with the backend's `pledge` set).
+3. Recomputes and compares medium identity (`raw` or `model` + on-disk DUID/GUID check) on that descriptor.
+4. Re-checks mounts per target partition and performs partition-table writes through that same descriptor.
 
-Dzięki temu podmiana nazwy urządzenia po walidacji nie przekierowuje
-zapisu, a podmiana nośnika na inny o podobnym układzie jest wykrywana.
+## 3. Partition Table & Parser Safety
 
-### Ograniczenia K-02
+- **GPT integrity (S-02):** verifies signature, revision 1.0, header size, zero `reserved` field, header CRC32, entry table CRC32, overflow-free LBA bounds (`entries_lba`, `alternate_lba`, `first_usable`/`last_usable`), backup header consistency, byte-for-byte equality of primary and backup entry arrays, and all active entry ranges. Any mismatch sets `write_allowed = 0`.
+- **MBR / EBR integrity:** validates Extended partition bounds without integer wraparound, rejects EBR loops, backward links, nested Extended entries, zero logical entries, overlapping logical partitions, and chains exceeding `PM_MAX_EBR_CHAIN` (60).
+- **Disklabel & image loader hardening:**
+  - `label_checksum()`, `read_label_at()`, `parse_label_buf()`, and `pm_image_verify_label_fd()` enforce `d_npartitions <= MAXPARTITIONS` (16), preventing stack out-of-bounds reads on malformed images (including `d_npartitions = 65535`).
+  - `pm_image_init()` zeroes GPT header/entry regions with bounded 4 KiB chunk loops (`pwrite_zero_range()`), eliminating the earlier stack buffer over-read.
+  - `pread_full()`/`pwrite_full()` reject offsets/lengths exceeding `INT64_MAX`, and `pm_image_load()` cleans up `list->count` cleanly on parser errors.
+  - `pm_image_write()`, `pm_image_init()`, `pm_image_extract_partition()`, and `pm_image_resize_partition()` open targets with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` and validate `fstat(fd, &st)` + `S_ISREG(st.st_mode)` on the open descriptor, eliminating `stat() -> open()` TOCTOU windows and FIFO hangs.
+- **Direct disklabel write verification:** after writing a disklabel, the backend reads back the raw label sector and verifies magic, checksum, `boundstart`/`boundend`, `c` partition, child partitions, and foreign `i-p` alias entries before refreshing the kernel label.
 
-- Dwa bajtowo identyczne nośniki (klony) mają identyczną tożsamość
-  surową; warstwa blokowa nie pozwala ich odróżnić bez identyfikatora
-  sprzętowego. Nie jest to obejście przez nazwę ani rozmiar, ale granica
-  modelu.
-- Starszy `pm-priv-helper` nie zwraca tożsamości surowej. GUI używa wtedy
-  `model`; nośnik bez DUID/GUID jest odrzucany. Aktualizacja pomocnika
-  (źródła w tym repozytorium) usuwa to ograniczenie.
-- Backend obrazów zapisuje atomowo do pliku wybranego przez użytkownika;
-  weryfikacja tożsamości dotyczy backendu urządzeń (dyski fizyczne, vnd).
+## 4. Filesystem Operations, Recovery, and Timeout Safety
 
-## 3. Integralność GPT (S-02)
+- **Confirmed filesystem detection (W-03):** ext2/3/4, NTFS, FAT, FFS/UFS variants, and other filesystems are confirmed from superblock/BPB signatures rather than trusting partition type IDs alone. Unconfirmed entries (e.g. `ext2/3/4?`, `NTFS?`) cannot be shrunk blindly.
+- **OpenBSD FFS SHRINK recovery & integrity:**
+  - Refuses `/tmp`, `/tmp/*`, empty backup paths, and volatile filesystems (`mfs`, `tmpfs`); requires a persistent working directory outside the target filesystem (preferring a separate physical drive) with verified free space before any destructive step.
+  - Takes a read-only pre-shrink tree snapshot (SHA-256 of regular files + directory hierarchy, permissions, UID/GID, BSD `st_flags`, symlinks, hardlink topology, mtime, special nodes), runs `dump -0 -a`, `fsync()`s dump and directory, verifies dump readability (SHA-256 + `restore -t`), and writes `backup.info`.
+  - Runs `restore -r` **without `-y`** (never silently skipping read errors) and checks output for read/resync warnings even on exit status 0.
+  - Runs independent `fsck_ffs -fn`, verifies actual FFS size, remounts read-only to verify SHA-256 and full metadata against the pre-shrink snapshot, and verifies reloaded partition boundaries **before** removing `backup.dump`.
+  - On any failure after dump verification, preserves `backup.dump` and `backup.info`, reports the real stage and preserved path, and never declares fake automatic rollback.
+- **Tool timeout policy:** read-only tools have a bounded inactivity timeout (`SIGTERM` grace before `SIGKILL`); modifying/writing/migrating tools are **never automatically killed with `SIGKILL`** on silent stdout/stderr, preventing mid-write filesystem corruption.
+- **Audit checks (`tests/audit_source.sh`):** static source checks strip C comments before matching so comments cannot produce false PASS results, and are complemented by compiled object symbol checks (`nm -u`) verifying absence of `system`, `popen`, `execl*`, `execvp*`, `posix_spawn`, `getpass`, `readpassphrase`, `ioctl` in `device.o`/`priv_helper.o`, `pwrite` in GUI/helper/client/`device_main`, and `open` in `device_main`.
 
-Dla GPT weryfikowane są:
+## 5. Known Limitations
 
-- sygnatura `EFI PART`, wersja 1.0, rozmiar nagłówka 92..sektor,
-- zerowe pole `reserved`,
-- CRC nagłówka (z wyzerowanym polem CRC),
-- CRC tablicy wpisów,
-- `my_lba`, `alternate_lba`, `first/last usable`, `entries_lba`
-  w granicach nośnika i bez nakładania na kopię,
-- poprawność nagłówka zapasowego, jego `my_lba`/`alternate_lba`,
-  zgodność GUID dysku, licznika i rozmiaru wpisów oraz CRC,
-- bajtowa równość głównej i zapasowej tablicy wpisów,
-- każdy wpis w obszarze użytecznym.
-
-Każda niespójność ustawia `write_allowed=0` i blokuje zapis. Wynik
-tekstowego `fdisk` nie jest wystarczający.
-
-## 4. Systemy plików ext (W-03)
-
-`FS_EXT2FS` w disklabel nie mówi, czy to ext2, ext3 czy ext4. Typ jest
-ustalany z superbloku (magic `0xEF53`, blok 4096 B) i flag
-`compat/incompat/rocompat` przez wspólną funkcję używaną w GUI i w
-weryfikacji backendu. Brak potwierdzenia oznacza typ niepotwierdzony
-(`ext2/3/4?`), a nie zgadywany `ext2`.
-
-## 5. Walidacja planu (S-01)
-
-- `--check` bez root: `PMCHECK precheck=ok full=no` — sprawdzane są
-  składnia planu, istnienie urządzenia i mounty. To nie jest pełna
-  walidacja.
-- `--check` z root: `PMCHECK full=ok` po odczycie tablicy, sprawdzeniu
-  tożsamości, geometrii, mountów i walidacji całego planu.
-- `--apply` bez root kończy się kodem 3 przed otwarciem urządzenia.
-
-## 6. Znane ograniczenia poza zakresem
-
-- Brak transakcyjności całego planu: przerwanie po zapisie tablicy może
-  pozostawić stan częściowy (`partial=1`).
-- Brak bezpiecznego zmniejszania FFS/FAT/NTFS.
-- Brak obsługi partycji rozszerzonych MBR.
-- Formalny audyt kryptograficzny implementacji SHA-256 nie został
-  wykonany; testy obejmują wektory FIPS 180-4.
-
-
-## Dodatkowe warunki RESIZE (2026-11-18)
-
-Zmniejszanie nie rozstrzyga bezpieczeństwa po samym polu typu ani etykiecie
-`unused`/swap. Rzeczywisty FS musi być zgodny z planem; obszar bez FS wymaga
-pełnej kontroli zer. ext: tylko zweryfikowane parametry, zaufane narzędzia roota,
-kontrola offline bez wymuszania, FS przed granicami przy shrink, wzrost granic
-przed wzrostem FS na urządzeniu, niezależny superblok, ponowne mount-check po fsck.
-Nowa sekcja pomocnika jest tylko odczytem ograniczonym do zakresów disklabel.
-FFS/FAT/NTFS shrink i przenoszenie danych pozostają wyłączone. Pełny opis:
-[RESIZE.md](RESIZE.md). Uszkodzenie/awaria po rozpoczęciu zmiany FS jest wynikiem
-częściowym, nigdy pozorowanym sukcesem ani obietnicą atomowości urządzenia.
+- **No cross-step device transactions:** power loss or hardware I/O error after partition-table or filesystem writes begin can leave a partial state (`partial=1`).
+- **Byte-identical media clones (K-02):** two byte-for-byte identical disks share the same raw SHA-256 identity.
+- **Sanitizer support on OpenBSD 8.0:** Clang on OpenBSD 8.0 amd64 does not support `-fsanitize=address`; memory/UB verification uses `-fsanitize=undefined -fsanitize-minimal-runtime -fno-sanitize-recover=all` together with OpenBSD `MALLOC_OPTIONS=CFJGS` (canaries, freecheck, junk, guard pages).
+- **No formal cryptographic or external penetration audit:** SHA-256 is verified against FIPS 180-4 vectors and system `<sha2.h>`.

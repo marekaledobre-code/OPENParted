@@ -1,194 +1,73 @@
-# Aktualny stan RESIZE — 2026-11-18
+# RESIZE, MOVE, GROW, SHRINK, and RESIZE LEFT (0.6.0-dev)
 
-Główne binarki z kanonicznego bin/ są teraz poprawionym kompletem; jedyna wersja
-do uruchomienia to bin/openbsd-partition-manager. Pełne make test oraz 24
-operacje GUI EXT2/3/4 SHRINK/GROW z fsck i SHA256: PASS. Backend i helper
-odpowiadają bajtowo zaliczonemu pełnemu testowi vnd, w tym GROW FFS.
+*Polish version: [RESIZE.pl.md](RESIZE.pl.md)*
 
-Obsługa urządzeń w zwykłym GUI nadal wymaga wymiany starszego systemowego
-helpera bez metadanych EXT. Instalacja jest przygotowana:
-./install-resize-helper.sh --install
-Obecna sesja nie może jej dokończyć: doas -n zwraca Authentication required.
-Nie uznajemy tego za ukończone wdrożenie urządzeń. Skrypt zachowuje doas,
-instaluje wyłącznie czytający helper root:operator/2755 i nie dotyka dysków.
+This document describes the currently implemented resize and move behavior in OPENParted `0.6.0-dev` on OpenBSD 8.0 amd64, including execution order, verification, recovery rules, and known limitations. Statements below reflect implemented code and executed tests; untested hardware paths are explicitly marked as such.
 
-Usunięto pomijanie metadanych FS przy bezpośrednio dostępnych tablicach.
-GROW domyślnie obejmuje obsługiwany FS, a backend wybierany jest obok GUI.
-Zakresy i kolejność FS/tablica pozostają walidowane; minimum EXT nie jest
-zgadywane. SHRINK FFS pozostaje niedostępny. Szczegóły i aktualne dowody:
-REPAIR-STATUS.md oraz repair-backups/resize-gui-20261118/.
+## 1. Capability Matrix
 
-Poniższy opis zawiera również historię wcześniejszego wstrzymania wdrożenia.
+| Target / Filesystem | SHRINK | GROW (boundaries + FS) | MOVE / RESIZE LEFT | Mechanism & Notes |
+| --- | --- | --- | --- | --- |
+| **ext2 / ext3 / ext4** (4 KiB block, internal journal, no encrypt/meta_bg) | **Native in-place** (`e2fsck -fn` → `resize2fs` → `e2fsck -fn` → shrink bounds) | **Yes** (bounds → `e2fsck -fn` → `resize2fs` → `e2fsck -fn`) | **Yes** (`MOVE` + `RESIZE LEFT` in single APPLY) | Requires trusted `/usr/local/sbin/e2fsck` and `/usr/local/sbin/resize2fs`. |
+| **NTFS** (confirmed BPB) | **Native in-place** (`ntfsresize -n` → `ntfsresize` → boot verification → shrink bounds) | **Yes** (bounds → `ntfsresize` → boot verification) | **Yes** (`MOVE` + `RESIZE LEFT`) | Requires trusted `/usr/local/sbin/ntfsresize`; unconfirmed `NTFS?` is refused. |
+| **FAT16 / FAT32** | **Native in-place** (built-in cluster/FAT check; refuses if occupied clusters lie past target) | **Yes** (built-in FAT resize + BPB update) | **Yes** (`MOVE` + `RESIZE LEFT`) | FAT12 shrink is refused. |
+| **NetBSD FFSv1** (`ffsv1`) | **Native in-place** (`resize_netbsd` + `pm_ffsv1_check_fd` before/after) | **Yes** (`resize_netbsd`) | **Yes** (`MOVE` + `RESIZE LEFT`) | Native tool ported to OpenBSD (`/usr/local/sbin/openparted/resize_netbsd`). |
+| **NetBSD FFSv2** (`ffsv2`) | **Offline migration** (`migrate_bsd_ufs` + `newfs_netbsd` + `fsck_netbsd`) | **Yes** (`resize_netbsd`) | **Yes** (`MOVE` + `RESIZE LEFT`) | Creates smaller verified target image before touching source; verifies SHA-256, metadata, extattr/ACL, and `fsck_netbsd`. |
+| **FreeBSD UFS1 / UFS2** (`ufs1`, `ufs2`) | **Offline migration** (`migrate_bsd_ufs` + `newfs_freebsd` + `fsck_freebsd`) | **Yes** (`growfs_freebsd`) | **Yes** (`MOVE` + `RESIZE LEFT`) | Same offline migration pipeline with `fsck_freebsd`; supports 512 B and 4096 B sectors. |
+| **OpenBSD FFS** (`ffs` on device disklabel `a-p`) | **Backup / recreate** (`dump` → `newfs` → `restore`, device mode only) | **Yes** (`growfs` on unmounted device disklabel) | **MOVE** on disklabel; **RESIZE LEFT** on device | See Sections 3 and 4 for strict workspace, verification, and recovery requirements. Not enabled on image files. |
+| **exFAT / linux-swap** | Refused (no shrink) | **Yes** (built-in grow) | **Yes** (`MOVE` + `RESIZE LEFT`) | Swap shrink on devices refused without independent `swapctl` verification. |
+| **f2fs** | Refused | **Yes** (`resize.f2fs`) | **Yes** | Grow only. |
+| **XFS / Btrfs / HFS / HFS+ / NILFS2 / UDF / APFS** | Refused | Boundaries only (FS not grown) | **MOVE** only (no FS grow) | No safe resize tool on OpenBSD. |
+| **MBR Extended / EBR** | Yes (refused if logical children would be clipped) | Yes | Supported (including logical MOVE and non-destructive `TO_LOGICAL`) | Logical EBR chain validated before/after. |
+| **Unformatted partition (no FS detected)** | Only after full-partition zero verification | Yes (boundaries) | Yes | Any non-zero byte refuses shrink; unknown FS is never treated as empty. |
 
----
+## 2. Execution Order
 
-# RESIZE — zakres, kolejność i weryfikacja (2026-11-18)
+- **SHRINK (in-place or offline migration):** filesystem shrink/migration and independent integrity verification run **before** the partition table is updated. Partition boundaries are reduced only after the smaller filesystem is verified.
+- **GROW:** on devices, partition boundaries are written and kernel disklabel geometry is refreshed and verified **before** growing the filesystem. On image files, operations execute in working copies and replace the image atomically after verification.
+- **MOVE:** copies data in 8 MiB chunks (backward when overlapping to the right, forward when overlapping to the left), records per-chunk checksums, calls `fsync()`, re-reads and verifies every chunk, and updates partition tables + hidden-sector/BPB offsets only after verification passes. Zero blocks are always written during MOVE so stale data in the destination region cannot survive.
+- **RESIZE LEFT (single APPLY):** executes Stage 1/2 (`MOVE` + verification + updated start/size boundaries) followed by Stage 2/2 (`GROW` of the filesystem). If Stage 1 fails, Stage 2 is not started; if Stage 2 fails, the exact partial state is reported without fake rollback.
 
-## Kontynuacja 18.11: wyniki i blokada wdrożenia
+## 3. Native SHRINK vs. Offline Migration vs. OpenBSD FFS Backup/Recreate
 
-**Nowy RESIZE nie jest wdrożony.** Natywne obrazy i ścieżka GUI przeszły testy;
-uprzywilejowany backend `vnd` nie został uruchomiony z powodu
-`doas: Authentication required` (kod 1). Stare główne binarki i systemowy helper
-pozostają niezmienione. Testów po wdrożeniu nie wykonano.
+1. **Native in-place SHRINK (`ext2/3/4`, `NTFS`, `FAT16/32`, `NetBSD FFSv1`):**
+   - Relocates data blocks and shrinks the filesystem in place using the filesystem's native tool (`resize2fs`, `ntfsresize`, `resize_netbsd`, or built-in FAT logic), preceded and followed by read-only integrity checks (`e2fsck -fn`, `ntfsresize -n`, `pm_ffsv1_check_fd`) and superblock/BPB size verification.
+2. **Offline Migration (`NetBSD FFSv2`, `FreeBSD UFS1/UFS2`):**
+   - Because upstream tools do not support safe in-place shrink for these variants, OPENParted builds a fresh smaller filesystem image in a working directory (`newfs_netbsd`/`newfs_freebsd`), copies all files and metadata via `migrate_bsd_ufs`, verifies the target image with independent upstream `fsck` (`fsck_netbsd`/`fsck_freebsd`) and full SHA-256 + metadata + extattr/ACL comparison **before** overwriting the source partition, and writes the verified image back before shrinking partition boundaries.
+   - If an unsupported feature cannot be preserved, the operation is refused before modifying the source.
+3. **OpenBSD FFS Backup/Recreate (`ffs` on device disklabel `a-p`):**
+   - OpenBSD `growfs(8)` only grows FFS; there is no native in-place FFS shrink tool on OpenBSD.
+   - `pm-device-backend` executes:
+     1. Pre-checks: unmounted partition, `fsck_ffs -fn`, superblock inspection, target capacity check, and persistent workspace validation.
+     2. Read-only mount (`mount -r -o nodev,nosuid,noexec`) of the source partition to build a full pre-shrink tree snapshot (SHA-256 of every regular file, directory hierarchy, permissions, UID/GID, BSD `st_flags`, symlinks, hardlink topology, mtime, and special nodes), then unmount.
+     3. Level-0 dump (`/sbin/dump -0 -a -f backup.dump <part>`), durable `fsync()` of both `backup.dump` and its directory, full sequential read-back SHA-256 verification of `backup.dump`, catalog check via `/sbin/restore -t`, and durable `backup.info` recovery metadata (`fsync()`).
+     4. Partition table update + raw disklabel verification + kernel label refresh.
+     5. `/sbin/newfs -O <1|2>`, read-write mount, `/sbin/restore -r -f backup.dump` (**without `-y`** so read errors are never silently skipped; output is also checked for error/resync warnings even on exit code 0), unlink `restoresymtable`, and unmount.
+     6. Independent `/sbin/fsck_ffs -fn`, actual FFS size check (`0 < after <= target < before`), read-only remount, and full SHA-256 + metadata tree comparison against the pre-shrink snapshot.
+     7. Full device reload (`pm_device_load` + `pm_verify_reload`) and post-resize FFS probe.
+     8. **Only after all checks pass** are `backup.dump`, `backup.info`, and the temporary directory removed.
 
-Potwierdzono wymuszoną pełną kompilację trzech komponentów z tego drzewa (`make -B all`
-z nadpisaniem nazw docelowych na istniejące `.resize-candidate`), pełne `make test`
-oraz osobne `make resize-test`. Końcowy `make test` uruchomiono z `PM_TEST_APP`,
-`PM_DEVICE_BACKEND` i `PM_PRIV_HELPER` wskazującymi ten sam nowy komplet.
-`PM_RESIZE_GUI_APP` kierował dodatnie przypadki ext przez dialog, kolejkę i
-asynchroniczne APPLY na prywatnym Xvfb; to nie był tylko test startu kandydata.
+## 4. Working Directory Requirements & Recovery Procedures
 
-Dla EXT2/EXT3/EXT4 × czterech układów (GPT, MBR, disklabel/GPT, disklabel/MBR)
-wykonano 24 rzeczywiste operacje GUI: 48→16→64 MiB. Po każdej sprawdzono stały
-początek i nowe granice, niezależny rozmiar FS z superbloku, `e2fsck -fn` i SHA256
-pliku. Shrink wymusza przeniesienie danych zaalokowanych poza przyszłą granicą.
-Osobny natywny przebieg bez GUI przeszedł takie same kontrole w 12 kombinacjach.
-Odmowy pozostawiają SHA256 całego obrazu bez zmian. Jasny/ciemny dialog oraz
-anulowanie bez zmiany obrazu także przeszły.
+- **No `/tmp` or memory-backed filesystems:** OpenBSD FFS shrink refuses an empty backup directory, `/tmp`, `/tmp/*`, and volatile filesystems (`mfs`, `tmpfs`). A persistent directory outside the target filesystem with sufficient free space (`>= 1.5 * used + 16 MiB`) is required **before** any destructive step starts.
+- **Separate physical disk preferred:** The GUI default picker prefers a writable persistent directory on a different physical drive from the target disk. Storing the sole recovery backup on a separate physical drive protects against target-disk hardware failure.
+- **No fake automatic rollback:** If any step fails after `backup.dump` is verified (partition table write, `newfs`, `restore`, `fsck_ffs -fn`, SHA-256/metadata check, or final reload), OPENParted does **not** perform blind destructive auto-rollback and does **not** delete `backup.dump` or `backup.info`.
+- **Failure reporting:** The backend unmounts any temporary mount point, preserves `backup.dump` and `backup.info` on disk, and reports:
+  1. the exact failing step and error reason,
+  2. the real state of the partition table and filesystem,
+  3. the exact path of the preserved `backup.dump` file (alongside `backup.info` containing the dump SHA-256 and manual recovery command).
 
-Regresje CREATE/DELETE/FORMAT/APPLY, DEMO, READONLY, GUI obrazów, Linux/ext4,
-X11/TCP i PQI na **pliku obrazu**: PASS. Test obrazu pod ktrace:
-`IMAGE_WRITES=6 DEVICE_WRITES=0`. Test aktywnego setgid nowego helpera: **SKIP**,
-bo `/home` ma `nosuid`. Nie zastępuje go wynik testów zwykłych obrazów.
+## 5. Timeouts and Cancellation Policy
 
-GUI/backend zgłaszają 0.4, a oba helpery 0.5, lecz starszy zainstalowany helper
-nie ma `@@EXT@@`. Zgodność nowych metadanych potwierdzają test parsera i manifest
-SHA256; pełna integracja na urządzeniu oraz setgid nowej instalacji pozostają
-niepotwierdzone. Nie należy wnioskować zgodności wdrożenia z samych numerów wersji.
+- **Read-only operations** (`fdisk`, `disklabel`, `fsck -fn`, `restore -t`, `mount -r`, `ntfsresize -n`) use a bounded inactivity timeout (30 minutes) with `SIGTERM` grace before `SIGKILL`.
+- **Modifying operations** (`dump`, `restore -r`, `newfs`, `growfs`, `mkfs.*`, `resize2fs`, `ntfsresize`, `resize_netbsd`, `growfs_freebsd`, `migrate_bsd_ufs`) are **never automatically killed with `SIGKILL`** due to silent stdout/stderr. Instead, the backend polls `waitpid(WNOHANG)` periodically and emits honest elapsed-time/stage heartbeats (`PMHEARTBEAT`) without fake percentage progress.
+- **Safe cancellation points:** An operation can be cancelled safely only **before** destructive writes begin (during planning, pre-checks, or before partition-table/filesystem modification). GUI does not offer unconditional `SIGKILL` during active disk writes.
 
-Dodatkowy bezpieczny cel do testu pełnej ścieżki GUI istniejącego kandydata
-(nie zależy od `all` i nie podmienia głównych programów):
+## 6. Tested Scope & Known Limitations
 
-```
-PM_TEST_APP="$PWD/bin/openbsd-partition-manager.resize-candidate" make resize-gui-test
-```
-
-Zwykły `make test` zależy od `all`; przed zaliczeniem vnd należy jawnie nadpisać
-wszystkie trzy cele na kandydatów, tak jak w `build-final.log` i raporcie naprawy.
-Nie wykonywać domyślnego `make all` jako sposobu na częściowe wdrożenie.
-
-Rozszerzono `tests/test_resize_vnd.py`: przygotowuje plik poza przyszłą granicą,
-sprawdza SHA256 i przeniesienie bloków po shrink/grow, niezależny superblok i
-rozmiar partycji, fsck, odczyt helpera z `@@EXT@@` oraz kontrolę FFS po grow.
-Zachowuje wyniki, disklabel i odczyty helpera w prywatnym `/tmp/pm-resize-vnd-*`
-także po sukcesie. Te nowe kontrole nie zostały dotąd wykonane z root.
-
-Wymagane wznowienie na OpenBSD:
-
-```
-cd /home/jeruba/projects/openbsd-partition-manager-deepcode
-make tests/resize_device_plan
-doas /usr/local/bin/python3 tests/test_resize_vnd.py
-```
-
-Dopiero po PASS: backup/instalacja helpera na non-nosuid, wdrożenie spójnego
-kompletu z rollbackiem oraz testy po wdrożeniu. Następnie zatrzymać się przed
-fizycznym USB. FFS/FAT/NTFS SHRINK i MOVE nadal są wyłączone; wzrost FS FFS
-wymaga potwierdzenia testem vnd, FAT/NTFS mają tylko wzrost granic.
-
-Dowody: `repair-backups/resize-continuation-20261118/`, w tym `verification.json`,
-`component-manifest.json`, oba pełne logi make, `resize-test-final-native.log`,
-24 logi `gui-resize/`, zrzuty obu motywów i `vnd-authorization.log`.
-Szczegółowy bieżący raport: początek `REPAIR-STATUS.md`; starsze wpisy są historią.
-
-
-Kanoniczne źródła: `/home/jeruba/projects/openbsd-partition-manager-deepcode` na OpenBSD 8.0. Nie utworzono nowego projektu ani gałęzi. Artefakty `.resize-candidate` w `bin/` służą weryfikacji bez nadpisywania działającego programu. Stan wdrożenia i logi: `REPAIR-STATUS.md`.
-
-## Macierz możliwości
-
-| Cel | Zmniejszenie | Powiększenie granic | Powiększenie FS |
-| --- | --- | --- | --- |
-| Główna partycja GPT / podstawowa MBR bez FS | Tak, dopiero po pełnym odczycie i stwierdzeniu samych zer | Tak, do kolejnego sąsiada / końca użytecznej przestrzeni | Nie dotyczy |
-| Wewnętrzna partycja disklabel bez FS | Tak, te same kontrole; wewnątrz kontenera | Tak, do sąsiada / końca kontenera | Nie dotyczy |
-| ext2/ext3/ext4, zweryfikowany blok 4096 B | FS najpierw, granice potem; osobny APPLY | Tak | Tak, jawny wybór w GUI |
-| ext z innym blokiem, external journal, needs_recovery, meta_bg, encryption, bigalloc | Niedostępne w tej implementacji | Tak, same granice | Niedostępne |
-| FFS | Niedostępne | Tak | `growfs`, tylko niezamontowana partycja disklabel na urządzeniu |
-| FAT / NTFS / pozostałe FS | Niedostępne | Tak, same granice | Niedostępne |
-| Swap | Obraz: wyłącznie rzeczywiście pusty obszar; urządzenie: odmowa do czasu osobnej kontroli swapctl | Same granice | Nie dotyczy |
-| Kontener OpenBSD | Niedostępne; nie ucinać disklabel ani dzieci | Zachowano istniejące powiększanie backendu, ograniczone geometrią; GUI kieruje do dziecka | Nie dotyczy |
-| Extended MBR / EBR i obce zagnieżdżone etykiety | Brak implementacji zmiany ich struktury | Bez deklaracji obsługi ich wewnętrznego układu | Niedostępne |
-| Zmiana początku / przesuwanie | **Wyłączone** | **Wyłączone** | Dane nie są przenoszone przez sam zapis tablicy |
-
-Wiersz ext oznacza zaimplementowaną ścieżkę, nie potwierdzony test urządzenia. Testy zwykłych obrazów są wykonane. Test `vnd` backendu uprzywilejowanego wymaga uwierzytelnienia doas i jest osobnym warunkiem wdrożenia na urządzenia. Nie wykonywano zapisów na USB ani dysku systemowym.
-
-## Co wykazał audyt
-
-- `src/gui_app.c`: stary dialog znał tylko rozmiar MiB i opcję FFS; nie pokazywał przestrzeni przed/za partycją. Obecnie zachowuje dokładną geometrię sektorową, pokazuje aktualny rozmiar, minimum (lub jego brak), maksimum, nowy rozmiar, przestrzeń przed/za oraz stały początek. Oba motywy używają istniejącego systemu stylów.
-- `src/ops.c`: zmniejszanie już istniało dla `unused`/`none`/swap. Puste pole FS było celowo odrzucane. Wpis disklabel dla pustego obszaru może mieć również znacznik `—` albo niepotwierdzony, wywnioskowany z typu partycji znacznik rodziny ext. Żaden z tych napisów nie jest dowodem braku danych. Teraz dopuszczenie geometryczne zawsze wymaga kontroli rzeczywistej zawartości przed zmniejszeniem. Naprawiono wyliczanie maksimum dla początku niebędącego wielokrotnością MiB, przepełnienie bajtów i żądania zmiany początku.
-- `include/pm_model.h`: typ FS i `ext_resize_ready` są odrębne. Samo rozpoznanie rodziny ext nie oznacza obsługi jej parametrów przez tę implementację. Metadane pomocnicze nie zastępują ponownego odczytu backendu.
-- Kolejka / serializacja: zachowano format planu i istniejące operacje. `grow_fs` wybiera wzrost FFS/ext; shrink ext zawsze obejmuje FS. Dla shrink wymagany jest istniejący cel, a zmiana FS przez wcześniejszy FORMAT nie może służyć ominięciu ograniczeń. RESIZE ext z operacją FS wymaga osobnego APPLY. Nie udostępniono SHRINK FFS ani MOVE.
-- `src/image.c`: RESIZE ext pracuje na prywatnej kopii FS i roboczej kopii całego obrazu. Oryginalny plik podmieniany jest dopiero po kontroli. Uszkodzony FS, zbyt mały cel lub nieznane dane powodują odmowę. Zmieniono odczyt wyjścia narzędzi tak, aby dłuższy komunikat fsck nie zamykał potoku przed końcem procesu. Narzędzia mają ustalone środowisko.
-- `src/device.c`: shrink ext odbywa się przed zapisem tablicy; wzrost FS po zapisie i sprawdzeniu geometrii jądra. Tożsamość nośnika i dotychczasowe zabezpieczenia doas pozostają obowiązkowe. Dodano ponowne sprawdzanie mountów także po długim fsck, niezależny superblok ext i kontrolę FFS przed/po growfs. Każda awaria po rozpoczęciu modyfikacji FS daje wynik częściowy, nawet jeśli tablica jeszcze się nie zmieniła.
-- `src/priv_helper.c`: pomocnik pozostaje wyłącznie czytający. W istniejącym `--read` dodano sekcję `@@EXT@@`: ograniczony odczyt superbloku wewnątrz zakresów pochodzących z disklabel. Nie przyjmuje dowolnej ścieżki, offsetu ani komendy. Klient dopasowuje wyniki po dokładnym początku i rozmiarze. Starszy zainstalowany pomocnik działa nadal, lecz nie potwierdza gotowości ext do shrink; GUI nie udaje wtedy wsparcia.
-
-## Polecenia i kolejność
-
-Przed potwierdzeniem APPLY GUI wyświetla Dry Run z celem, stałym początkiem, starym/nowym rozmiarem, narzędziami i kolejnością. Zapis tablicy wykonuje istniejący backend bez powłoki, przez deskryptor, a nie fikcyjne polecenie fdisk.
-
-Zmniejszenie ext (4 KiB):
-
-1. Ponowny odczyt tablic, tożsamości, sygnatury i mountów; zgodność FS z planem.
-2. `/usr/local/sbin/e2fsck -fn <partycja lub prywatna kopia FS>` — wymagany dokładnie kod 0; bez automatycznej naprawy.
-3. Ponowna kontrola mountów na urządzeniu.
-4. `/usr/local/sbin/resize2fs <cel FS> <nowy_rozmiar_bajtów / 4096>` — bez `-f`.
-5. Ponowny `/usr/local/sbin/e2fsck -fn <cel FS>` i niezależny odczyt liczby bloków / rozmiaru bloku.
-6. Dopiero potem mniejsze granice GPT/MBR/disklabel i ponowny odczyt. FS nigdy nie może wykraczać poza nowy zakres.
-
-Powiększenie urządzenia: najpierw większe granice i zgodna geometria jądra, potem sekwencja FS. Obraz przygotowuje wszystkie zmiany w kopiach; publicznie widoczny wynik powstaje atomowo po weryfikacji. Dla FFS: `/sbin/fsck_ffs -fn <partycja>`, `/sbin/growfs -y <partycja>`, niezależny odczyt faktycznego wzrostu i `/sbin/fsck_ffs -fn <partycja>`.
-
-Bez FS: pełny odczyt **całej partycji**, nie tylko kilku sygnatur ani odcinanego ogona. Każdy niezerowy bajt lub błąd odczytu blokuje shrink. Nie da się bezpiecznie utożsamić nieznanego FS z pustą partycją.
-
-## Minimalny rozmiar
-
-Dla ext nie podajemy zgadywanego minimum. `resize2fs -P` jest oszacowaniem, nie gwarancją (upstream opisuje ograniczenia tej kalkulacji). 1 MiB w modelu jest minimum geometrii, nie minimalnym rozmiarem zawierającym pliki. Faktycznie wybrany cel musi przejść resize i fsck; obrazy robią to na kopii. Dla pustej partycji minimum geometrii jest bezpieczne dopiero po pełnym potwierdzeniu zer. FFS/FAT/NTFS nie mają w OPENParted operacji shrink.
-
-## Propozycja dla obecnie nieobsługiwanych FS
-
-FFS: `growfs(8)` nie ma trybu zmniejszania. Bezpieczny pierwszy etap przyszłej
-implementacji to przebudowa **wyłącznie obrazu** w osobnym pliku: eksport pełnej
-zawartości i metadanych FFS, utworzenie mniejszego nowego FFS, odtworzenie danych,
-porównanie całego drzewa (SHA256 plików, właściciele, tryby, flagi BSD, powiązania
-twarde i symboliczne), fsck, a dopiero na końcu atomowa podmiana obrazu. Wymaga to
-osobnych testów metadanych i uprawnień oraz miejsca na pełną kopię. Nie jest to
-zaimplementowany shrink istniejącego FFS i nie zostaje udostępnione jako RESIZE.
-
-FAT/NTFS: brak przetestowanego adaptera w OPENParted; samo istnienie programu
-`ntfsresize` nie stanowi implementacji całej operacji. Następny adapter powinien
-najpierw działać na prywatnej kopii obrazu, sprawdzać stan woluminu, własne minimum,
-rozmiar sektorów, główny i zapasowy boot record oraz dane po shrink/grow. Dopiero
-zweryfikowany FS może wyznaczać nową granicę partycji. Nie wolno zastępować tego
-samą zmianą tablicy ani formatowaniem istniejącego woluminu.
-
-## Przenoszenie — projekt osobnego mechanizmu, nadal wyłączony
-
-Pierwsza implementacja powinna działać wyłącznie na obrazach: niezmienny snapshot źródłowy, pełna kopia docelowego zakresu w osobnym pliku, trwały dziennik etapów i SHA256 bloków, weryfikacja wszystkich danych przed zmianą tablicy, atomowa podmiana obrazu. Położenia GPT/disklabel, ich kopie i CRC, identyfikatory, sektory startowe i zależne od położenia pola FS/bootloaderów wymagają osobnej walidacji. Prosta zmiana LBA początku jest zabroniona. Dla urządzeń potrzebny jest dodatkowo zweryfikowany mechanizm odzyskiwania po utracie zasilania; kopiowanie nakładających się zakresów w miejscu nie zostaje włączone na podstawie samego poprawnego przypadku.
-
-## Uruchamianie testów
-
-```
-make resize-test
-```
-
-Wyłącznie pliki obrazów w prywatnym katalogu `/tmp`: GPT, MBR, oba zagnieżdżone disklabel, empty shrink/grow, brak miejsca przed sąsiadem, nieobsługiwany FS, mount w modelu, zmiana początku, przekroczenie granic i przepełnienie, nieznane niezerowe dane, zbyt mały ext, sfałszowane `swap`, FFS shrink jako odmowa. Dla każdego ext2/ext3/ext4: plik zaalokowany poza przyszłą granicą, usunięcie poprzedzającego pliku, realne przeniesienie bloków podczas shrink, SHA256 odzyskanej zawartości po shrink i grow oraz niezależne e2fsck.
-
-Test uprzywilejowanego backendu, nadal wyłącznie własne obrazy na wolnym vnd:
-
-```
-make tests/resize_device_plan
-# Kandydaci muszą być uprzednio zbudowani; nigdy nie wybieramy fizycznego dysku:
-doas /usr/local/bin/python3 tests/test_resize_vnd.py
-```
-
-Skrypt nie przyjmuje nazwy dysku. Szuka wolnego vnd, weryfikuje własny obraz przed APPLY i przed odłączeniem; przy błędzie zachowuje materiały. Obejmuje także rzeczywisty wzrost FFS na zagnieżdżonym disklabel. Samo przejście testów plikowych nie oznacza przejścia tej ścieżki jądra, unveil i autoryzacji. Instalacja nowego setgid pomocnika jest oddzielnym działaniem administratora; w tej sesji nie zmieniano `/usr/local/libexec` ani uprawnień.
-
-## Źródła ograniczeń narzędzi
-
-- [OpenBSD growfs(8)](https://man.openbsd.org/growfs.8): tylko wzrost, niezamontowany FS, po operacji fsck.
-- [Upstream resize2fs(8)](https://github.com/tytso/e2fsprogs/blob/master/resize/resize2fs.8.in): shrink FS przed granicami, wzrost po zwiększeniu urządzenia; minimum `-P` jest oszacowaniem.
-- [Upstream e2fsck(8)](https://github.com/tytso/e2fsprogs/blob/master/e2fsck/e2fsck.8.in): kontrola offline i znaczenie `-n` / kodów wyjścia.
-
-Odmowa jest konserwatywna: jeśli etykieta nadal deklaruje FFS/FAT/NTFS,
-nie odblokowujemy shrink na podstawie domniemania, że wolumin jest pusty.
-Niepotwierdzony znacznik rodziny ext z samego typu partycji jest traktowany
-jako nieznana zawartość i wymaga pełnej kontroli zer. Rzeczywisty ext może być
-zmniejszony wyłącznie ścieżką FS, nigdy tą kontrolą zastępczą.
+- **Verified by automated tests:** image-backed `make test`, `make move-test`, `make resize-left-test`, `make bsd-shrink-test` (512 B and 4096 B sectors, sparse images up to 2 TiB), simulated multi-stage OpenBSD FFS shrink failure tests (space exhaustion, dump, `restore -t`, table write, `newfs`, `restore` without `-y`, warning-on-exit-0, `fsck_ffs -fn`, size mismatch, 1-byte SHA-256 corruption, metadata/flags/symlink/hardlink/mtime mismatches, reload failure), and read-only real-disk discovery (`sd0`/`sd1`).
+- **Hardware tests reported by operator on `sd1` (0.6.0-dev):** NetBSD FFSv2 shrink (`39.3 → 29.8 GiB`), FreeBSD UFS2 shrink (`54.1 → 39.8 GiB`), and FreeBSD UFS2 re-grow (`44.5 GiB`) passed program-side verification; independent offline `fsck` was not run separately on physical `sd1`.
+- **Remaining limitations:**
+  - Multi-operation device plans are not atomic across power loss; interruptions after writes begin leave a reported partial state (`partial=1`).
+  - OpenBSD FFS shrink (`dump`/`newfs`/`restore`) is verified by unit and simulated-failure tests on persistent filesystems, not yet by a full privileged live-`vnd`/physical-disk run in this audit pass.
+  - Filesystems without safe OpenBSD shrink tools (XFS, Btrfs, HFS/HFS+, NILFS2, UDF, APFS, exFAT, f2fs) remain intentionally blocked from SHRINK.
