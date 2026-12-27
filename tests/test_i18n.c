@@ -121,6 +121,14 @@ main(void)
 		    "The hfsplus filesystem does not support growing left "
 		    "(requires both MOVE and GROW support)") != 0)
 			return 16;
+		snprintf(left_msg, sizeof left_msg,
+		    "RESIZE FAT: brak zgodnego blokowego urządzenia partycji "
+		    "dla /dev/rsd1i");
+		pm_tr_buffer(left_msg, sizeof left_msg);
+		if (strcmp(left_msg,
+		    "RESIZE FAT: no compatible block partition device for "
+		    "/dev/rsd1i") != 0)
+			return 17;
 	}
 	if (pm_language_save(PM_LANG_PL) != 0)
 		return 4;

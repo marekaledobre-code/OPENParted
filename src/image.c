@@ -206,6 +206,10 @@ pread_full(int fd, void *buf, size_t len, uint64_t off)
 	unsigned char *p = buf;
 	size_t done = 0;
 
+	if (off > (uint64_t)INT64_MAX || len > (uint64_t)INT64_MAX - off) {
+		errno = EINVAL;
+		return -1;
+	}
 	while (done < len) {
 		ssize_t n = pread(fd, p + done, len - done,
 		    (off_t)(off + done));
@@ -228,6 +232,10 @@ pwrite_full(int fd, const void *buf, size_t len, uint64_t off)
 	const unsigned char *p = buf;
 	size_t done = 0;
 
+	if (off > (uint64_t)INT64_MAX || len > (uint64_t)INT64_MAX - off) {
+		errno = EINVAL;
+		return -1;
+	}
 	while (done < len) {
 		ssize_t n = pwrite(fd, p + done, len - done,
 		    (off_t)(off + done));
@@ -260,6 +268,32 @@ pwrite_zero_range(int fd, uint64_t off, uint64_t len)
 		done += chunk;
 	}
 	return 0;
+}
+
+static int
+open_reg_image(const char *path, int flags, struct stat *st,
+    const char *nonreg_msg, const char *open_prefix, char *err, size_t errlen)
+{
+	int fd, fl;
+
+	fd = open(path, flags | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+	if (fd < 0) {
+		if (errno == ELOOP || errno == EISDIR || errno == ENXIO)
+			snprintf(err, errlen, "%s", nonreg_msg);
+		else
+			snprintf(err, errlen, "%s: %s", open_prefix,
+			    strerror(errno));
+		return -1;
+	}
+	if (fstat(fd, st) != 0 || !S_ISREG(st->st_mode)) {
+		snprintf(err, errlen, "%s", nonreg_msg);
+		close(fd);
+		return -1;
+	}
+	fl = fcntl(fd, F_GETFL);
+	if (fl >= 0 && (fl & O_NONBLOCK) != 0)
+		(void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+	return fd;
 }
 
 static uint32_t
@@ -429,9 +463,11 @@ fstype_to_fs(int fstype)
 static uint16_t
 label_checksum(const struct disklabel *dl)
 {
+	uint16_t nparts = dl->d_npartitions > MAXPARTITIONS ?
+	    MAXPARTITIONS : dl->d_npartitions;
 	const uint16_t *p = (const uint16_t *)dl;
 	const uint16_t *end = (const uint16_t *)
-	    &dl->d_partitions[dl->d_npartitions];
+	    &dl->d_partitions[nparts];
 	uint16_t sum = 0;
 
 	while (p < end)
@@ -445,6 +481,7 @@ parse_label_buf(const unsigned char *buf, size_t buflen, PmDisk *disk,
 {
 	struct disklabel dl;
 	size_t hdr, maxparts, copy;
+	uint32_t secsize;
 	uint16_t nparts;
 	unsigned int i;
 
@@ -459,15 +496,24 @@ parse_label_buf(const unsigned char *buf, size_t buflen, PmDisk *disk,
 	memcpy(&dl, buf, copy);
 	if (dl.d_magic != DISKMAGIC || dl.d_magic2 != DISKMAGIC)
 		return -1;
-	if (outer == NULL && dl.d_secsize >= PM_LABEL_SECTOR_BYTES) {
-		disk->sector_size = dl.d_secsize;
+	if (dl.d_npartitions > MAXPARTITIONS) {
+		if (err != NULL)
+			snprintf(err, errlen,
+			    "disklabel: nieprawidłowa liczba partycji");
+		return -1;
+	}
+	secsize = (dl.d_secsize >= PM_LABEL_SECTOR_BYTES &&
+	    dl.d_secsize <= 4096 &&
+	    (dl.d_secsize & (dl.d_secsize - 1)) == 0) ?
+	    dl.d_secsize : PM_LABEL_SECTOR_BYTES;
+	if (outer == NULL && dl.d_secsize >= PM_LABEL_SECTOR_BYTES &&
+	    dl.d_secsize <= 4096 && (dl.d_secsize & (dl.d_secsize - 1)) == 0) {
+		disk->sector_size = secsize;
 		if (disk->size_known)
-			disk->total_sectors = disk->size / dl.d_secsize;
+			disk->total_sectors = disk->size / secsize;
 	}
 	maxparts = (buflen - hdr) / sizeof(struct partition);
 	nparts = dl.d_npartitions;
-	if (nparts > MAXPARTITIONS)
-		nparts = MAXPARTITIONS;
 	if ((size_t)nparts > maxparts)
 		return -1;
 	if ((dl.d_secperunit != 0 || dl.d_secperunith != 0) &&
@@ -475,9 +521,11 @@ parse_label_buf(const unsigned char *buf, size_t buflen, PmDisk *disk,
 		uint64_t total = (uint64_t)dl.d_secperunit |
 		    ((uint64_t)dl.d_secperunith << 32);
 
-		disk->size = total * dl.d_secsize;
-		disk->size_known = 1;
-		disk->total_sectors = total;
+		if (total <= UINT64_MAX / secsize) {
+			disk->size = total * secsize;
+			disk->size_known = 1;
+			disk->total_sectors = total;
+		}
 	}
 	if (dl.d_packname[0] != '\0' && disk->label[0] == '\0')
 		snprintf(disk->label, sizeof disk->label, "%.*s",
@@ -492,6 +540,11 @@ parse_label_buf(const unsigned char *buf, size_t buflen, PmDisk *disk,
 		if (size_lba == 0)
 			continue;
 		start_lba = dl_part_off(&dl.d_partitions[i]);
+		if (start_lba > UINT64_MAX / secsize ||
+		    size_lba > UINT64_MAX / secsize) {
+			disk->write_allowed = 0;
+			continue;
+		}
 		p = outer != NULL ? pm_part_add_child(outer, PM_KIND_LABEL) :
 		    pm_disk_add_part(disk, PM_KIND_LABEL);
 		if (p == NULL)
@@ -502,9 +555,9 @@ parse_label_buf(const unsigned char *buf, size_t buflen, PmDisk *disk,
 		    sizeof p->fs);
 		p->fs_confirmed = 0;
 		p->index = i;
-		p->sector_size = dl.d_secsize != 0 ? dl.d_secsize : 512;
-		p->start = start_lba * p->sector_size;
-		p->size = size_lba * p->sector_size;
+		p->sector_size = secsize;
+		p->start = start_lba * secsize;
+		p->size = size_lba * secsize;
 		p->start_known = 1;
 		p->size_known = 1;
 		p->kind = PM_KIND_LABEL;
@@ -515,20 +568,31 @@ parse_label_buf(const unsigned char *buf, size_t buflen, PmDisk *disk,
 	return 1;
 }
 
+static void img_note_append(PmDisk *, const char *);
+
 static int
 read_label_at(int fd, uint64_t off, PmDisk *disk, PmPartition *outer,
     char *err, size_t errlen)
 {
 	unsigned char buf[PM_LABEL_SECTOR_BYTES];
 	struct disklabel dl;
+	size_t copy;
 	uint16_t stored;
 
 	if (pread_full(fd, buf, sizeof buf, off) != 0)
 		return -1;
 	memset(&dl, 0, sizeof dl);
-	memcpy(&dl, buf, sizeof buf);
+	copy = sizeof buf < sizeof dl ? sizeof buf : sizeof dl;
+	memcpy(&dl, buf, copy);
 	if (dl.d_magic != DISKMAGIC || dl.d_magic2 != DISKMAGIC)
 		return -1;
+	if (dl.d_npartitions > MAXPARTITIONS) {
+		img_note_append(disk,
+		    "disklabel: nieprawidłowa liczba partycji - zapis "
+		    "zablokowany");
+		disk->write_allowed = 0;
+		return -1;
+	}
 	stored = dl.d_checksum;
 	dl.d_checksum = 0;
 	if (label_checksum(&dl) != stored && disk->note[0] == '\0')
@@ -651,9 +715,15 @@ gpt_primary_bounds_ok(const GptHeader *h, uint64_t total, uint32_t ss,
 		snprintf(err, errlen, "GPT: tablica wpisów ma zły rozmiar");
 		return -1;
 	}
-	if (h->entries_lba + (elen + ss - 1) / ss > h->alternate_lba) {
-		snprintf(err, errlen, "GPT: tablica wpisów nachodzi na kopię");
-		return -1;
+	{
+		uint64_t esecs = (elen + ss - 1) / ss;
+
+		if (h->alternate_lba < esecs ||
+		    h->entries_lba > h->alternate_lba - esecs) {
+			snprintf(err, errlen,
+			    "GPT: tablica wpisów nachodzi na kopię");
+			return -1;
+		}
 	}
 	if (elen_out != NULL)
 		*elen_out = elen;
@@ -685,6 +755,10 @@ validate_gpt_loaded_fd(int fd, uint64_t total_bytes, uint32_t ss,
 	}
 	if (crc32_ieee(entries, elen) != h.entries_crc) {
 		snprintf(err, errlen, "GPT: suma kontrolna wpisów niezgodna");
+		return -1;
+	}
+	if (h.alternate_lba < (elen + ss - 1) / ss) {
+		snprintf(err, errlen, "GPT: brak miejsca na kopię wpisów");
 		return -1;
 	}
 	bentries_lba = h.alternate_lba - (elen + ss - 1) / ss;
@@ -882,6 +956,12 @@ load_gpt(int fd, PmDisk *disk, uint64_t file_size, uint32_t ss,
 		return -1;
 	}
 	entries_len = (size_t)h.entry_count * h.entry_size;
+	if (h.entries_lba > file_size / ss ||
+	    entries_len > file_size - h.entries_lba * ss) {
+		if (err != NULL)
+			snprintf(err, errlen, "GPT: nie można odczytać wpisów");
+		return -1;
+	}
 	entries = malloc(entries_len);
 	if (entries == NULL) {
 		if (err != NULL)
@@ -962,11 +1042,23 @@ load_gpt(int fd, PmDisk *disk, uint64_t file_size, uint32_t ss,
 		p->name[36] = '\0';
 		p->index = i + 1;
 		p->sector_size = ss;
-		p->start = e.first_lba * ss;
-		p->size = e.last_lba >= e.first_lba ?
-		    (e.last_lba - e.first_lba + 1) * ss : 0;
-		p->start_known = 1;
-		p->size_known = 1;
+		if (e.first_lba <= UINT64_MAX / ss) {
+			p->start = e.first_lba * ss;
+			p->start_known = 1;
+		} else {
+			p->start = 0;
+			p->start_known = 0;
+			disk->write_allowed = 0;
+		}
+		if (e.last_lba >= e.first_lba &&
+		    e.last_lba - e.first_lba < UINT64_MAX / ss) {
+			p->size = (e.last_lba - e.first_lba + 1) * ss;
+			p->size_known = 1;
+		} else {
+			p->size = 0;
+			p->size_known = 0;
+			disk->write_allowed = 0;
+		}
 		p->bootable = (e.attrs & 4) != 0;
 		p->has_label = strcmp(p->type, "OpenBSD") == 0;
 	}
@@ -1052,18 +1144,20 @@ validate_ebr_chain_fd(int fd, uint64_t ext_start, uint64_t ext_size,
 {
 	unsigned char ebr[512];
 	uint64_t ebr_lba = ext_start;
-	uint64_t ext_end = ext_start + ext_size;
+	uint64_t ext_end;
 	uint64_t prev_end = ext_start;
 	int step;
 
 	if (nrecs != NULL)
 		*nrecs = 0;
-	if (ss != 512 || ext_size == 0 || ext_end > total_sectors) {
+	if (ss != 512 || ext_size == 0 || ext_start > total_sectors ||
+	    ext_size > total_sectors - ext_start) {
 		if (err != NULL)
 			snprintf(err, errlen,
 			    "EBR: partycja rozszerzona poza granicami dysku");
 		return -1;
 	}
+	ext_end = ext_start + ext_size;
 	for (step = 0; step < PM_MAX_EBR_CHAIN; step++) {
 		const unsigned char *e0, *e1;
 		uint32_t rel_start, count, next_rel, next_cnt;
@@ -1107,6 +1201,14 @@ validate_ebr_chain_fd(int fd, uint64_t ext_start, uint64_t ext_size,
 					    (unsigned long long)ebr_lba);
 				return -1;
 			}
+			if (rel_start > ext_end - ebr_lba ||
+			    count > ext_end - (ebr_lba + rel_start)) {
+				if (err != NULL)
+					snprintf(err, errlen,
+					    "EBR: partycja logiczna poza "
+					    "rozszerzoną lub nakładająca się");
+				return -1;
+			}
 			abs_start = ebr_lba + rel_start;
 			abs_end = abs_start + count;
 			if (abs_start < prev_end || abs_end > ext_end) {
@@ -1136,9 +1238,16 @@ validate_ebr_chain_fd(int fd, uint64_t ext_start, uint64_t ext_size,
 		}
 		next_rel = rd32(e1 + 8);
 		next_cnt = rd32(e1 + 12);
+		if (next_rel == 0 || next_cnt == 0 ||
+		    next_rel >= ext_end - ext_start) {
+			if (err != NULL)
+				snprintf(err, errlen,
+				    "EBR: pętla lub nieprawidłowe łącze w "
+				    "LBA %llu", (unsigned long long)ebr_lba);
+			return -1;
+		}
 		next_lba = ext_start + next_rel;
-		if (next_rel == 0 || next_cnt == 0 || next_lba <= ebr_lba ||
-		    next_lba >= ext_end) {
+		if (next_lba <= ebr_lba || next_lba >= ext_end) {
 			if (err != NULL)
 				snprintf(err, errlen,
 				    "EBR: pętla lub nieprawidłowe łącze w "
@@ -1329,7 +1438,7 @@ pm_image_load(const char *path, PmDiskList *list, char *err, size_t errlen)
 
 	if (path == NULL || list == NULL)
 		return -1;
-	fd = open(path, O_RDONLY | O_CLOEXEC);
+	fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
 	if (fd < 0) {
 		if (err != NULL)
 			snprintf(err, errlen, "Nie można otworzyć obrazu %s: %s",
@@ -1383,6 +1492,9 @@ pm_image_load(const char *path, PmDiskList *list, char *err, size_t errlen)
 	if (rc != 0 && disk->scheme == PM_SCHEME_NONE)
 		rc = load_mbr(fd, disk, file_size, ss, err, errlen);
 	if (rc < 0) {
+		pm_disk_free(disk);
+		memset(disk, 0, sizeof *disk);
+		list->count--;
 		close(fd);
 		return -1;
 	}
@@ -1390,8 +1502,10 @@ pm_image_load(const char *path, PmDiskList *list, char *err, size_t errlen)
 	/* Etykiety disklabel wewnątrz partycji OpenBSD. */
 	for (i = 0; i < disk->part_count; i++) {
 		PmPartition *p = &disk->parts[i];
+		uint32_t pss = p->sector_size != 0 ? p->sector_size : 512;
 
-		if (!p->has_label || !p->start_known)
+		if (!p->has_label || !p->start_known ||
+		    p->start > file_size || pss > file_size - p->start)
 			continue;
 		(void)read_label_at(fd, pm_disklabel_offset_for(p), disk, p,
 		    NULL, 0);
@@ -2366,17 +2480,11 @@ pm_image_write(const char *path, const PmDisk *disk, char *err, size_t errlen)
 
 	if (path == NULL || disk == NULL)
 		return -1;
-	if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
-		snprintf(err, errlen,
-		    "Zapis dozwolony tylko dla zwykłego pliku obrazu");
+	fd = open_reg_image(path, O_RDWR, &st,
+	    "Zapis dozwolony tylko dla zwykłego pliku obrazu",
+	    "Nie można otworzyć obrazu do zapisu", err, errlen);
+	if (fd < 0)
 		return -1;
-	}
-	fd = open(path, O_RDWR | O_CLOEXEC);
-	if (fd < 0) {
-		snprintf(err, errlen, "Nie można otworzyć obrazu do zapisu: %s",
-		    strerror(errno));
-		return -1;
-	}
 	rc = pm_image_write_fd(fd, disk, (uint64_t)st.st_size, err, errlen);
 	close(fd);
 	return rc;
@@ -2396,17 +2504,16 @@ pm_image_init(const char *path, PmScheme scheme, PmDisk *disk, char *err,
 		snprintf(err, errlen, "Inicjalizacja obsługuje GPT lub MBR");
 		return -1;
 	}
-	if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+	if (path == NULL) {
 		snprintf(err, errlen,
 		    "Inicjalizacja dozwolona tylko dla zwykłego pliku obrazu");
 		return -1;
 	}
-	fd = open(path, O_RDWR | O_CLOEXEC);
-	if (fd < 0) {
-		snprintf(err, errlen, "Nie można otworzyć obrazu: %s",
-		    strerror(errno));
+	fd = open_reg_image(path, O_RDWR, &st,
+	    "Inicjalizacja dozwolona tylko dla zwykłego pliku obrazu",
+	    "Nie można otworzyć obrazu", err, errlen);
+	if (fd < 0)
 		return -1;
-	}
 	total = (uint64_t)st.st_size / 512;
 	if (scheme == PM_SCHEME_GPT) {
 		PmGuid g;
@@ -3412,7 +3519,7 @@ pm_image_format_partition(const char *path, const PmPartition *part,
 		snprintf(err, errlen, "Nieobsługiwany system plików: %s", fs);
 		return -1;
 	}
-	fd = open(path, O_RDONLY | O_CLOEXEC);
+	fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
 	if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
 		snprintf(err, errlen,
 		    "Formatowanie dozwolone tylko dla zwykłego pliku obrazu");
@@ -3529,17 +3636,19 @@ pm_image_extract_partition(const char *path, const PmPartition *part,
 		snprintf(err, errlen, "Brak danych partycji do ekstrakcji");
 		return -1;
 	}
-	if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
-		snprintf(err, errlen,
-		    "Ekstrakcja dozwolona tylko z pliku obrazu");
+	in = open_reg_image(path, O_RDONLY, &st,
+	    "Ekstrakcja dozwolona tylko z pliku obrazu",
+	    "Nie można otworzyć obrazu", err, errlen);
+	if (in < 0)
+		return -1;
+	if (part->start > (uint64_t)st.st_size ||
+	    part->size > (uint64_t)st.st_size - part->start) {
+		snprintf(err, errlen, "Odczyt partycji nie powiódł się");
+		close(in);
 		return -1;
 	}
-	in = open(path, O_RDONLY | O_CLOEXEC);
-	if (in < 0) {
-		snprintf(err, errlen, "open %s: %s", path, strerror(errno));
-		return -1;
-	}
-	out = open(outpath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+	out = open(outpath,
+	    O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
 	if (out < 0) {
 		snprintf(err, errlen, "open %s: %s", outpath, strerror(errno));
 		close(in);
@@ -4183,13 +4292,21 @@ pm_image_resize_partition(const char *path, const PmPartition *part,
 	int rc = -1, fd, native_shrink;
 	struct stat st;
 
-	if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || part == NULL ||
-	    !part->start_known || part->start > (uint64_t)st.st_size ||
-	    new_bytes > (uint64_t)st.st_size - part->start ||
-	    part->size > (uint64_t)st.st_size - part->start) {
+	if (path == NULL || part == NULL || !part->start_known) {
 		snprintf(err, errlen, "RESIZE wymaga poprawnych granic obrazu");
 		return -1;
 	}
+	fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+	if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+	    part->start > (uint64_t)st.st_size ||
+	    new_bytes > (uint64_t)st.st_size - part->start ||
+	    part->size > (uint64_t)st.st_size - part->start) {
+		if (fd >= 0)
+			close(fd);
+		snprintf(err, errlen, "RESIZE wymaga poprawnych granic obrazu");
+		return -1;
+	}
+	close(fd);
 	if (mkdtemp(dir) == NULL) {
 		snprintf(err, errlen, "Nie można utworzyć prywatnej kopii FS");
 		return -1;
@@ -4585,7 +4702,7 @@ fat_resize(const char *path, uint64_t new_bytes, int scratch,
 	}
 	if (S_ISCHR(st.st_mode)) {
 		if (block_alias(path, &st, bpb, sizeof bpb, 0,
-		    "RESIZE NTFS: brak zgodnego blokowego urządzenia partycji "
+		    "RESIZE FAT: brak zgodnego blokowego urządzenia partycji "
 		    "dla %s", blockpath, sizeof blockpath, err, errlen) != 0)
 			return -1;
 		target = blockpath;

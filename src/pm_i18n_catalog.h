@@ -819,6 +819,7 @@
 	{ "Punkty montowania (bez tablicy): %s.", "Mount points (without partition table): %s." },
 	{ "RESIZE FAT wymaga osobnego APPLY", "RESIZE FAT requires a separate APPLY" },
 	{ "RESIZE FAT wymaga rozmiaru >= 1 MiB wyrównanego do sektora", "RESIZE FAT requires a size of >= 1 MiB sector aligned" },
+	{ "RESIZE FAT: brak zgodnego blokowego urządzenia partycji dla %s", "RESIZE FAT: no compatible block partition device for %s" },
 	{ "RESIZE FAT: nieobsługiwany typ celu", "RESIZE FAT: Unsupported target type" },
 	{ "RESIZE FFS: ponowna weryfikacja na %s nie potwierdziła FFS (wykryto %s)", "RESIZE FFS: re-validation on %s did not confirm FFS (%s detected)" },
 	{ "RESIZE GUI reread confirms geometry", "RESIZE GUI reread confirms geometry" },
