@@ -42,7 +42,7 @@ This document describes the currently implemented resize and move behavior in OP
      2. Read-only mount (`mount -r -o nodev,nosuid,noexec`) of the source partition to build a full pre-shrink tree snapshot (SHA-256 of every regular file, directory hierarchy, permissions, UID/GID, BSD `st_flags`, symlinks, hardlink topology, mtime, and special nodes), then unmount.
      3. Level-0 dump (`/sbin/dump -0 -a -f backup.dump <part>`), durable `fsync()` of both `backup.dump` and its directory, full sequential read-back SHA-256 verification of `backup.dump`, catalog check via `/sbin/restore -t`, and durable `backup.info` recovery metadata (`fsync()`).
      4. Partition table update + raw disklabel verification + kernel label refresh.
-     5. `/sbin/newfs -O <1|2>`, read-write mount, `/sbin/restore -r -f backup.dump` (**without `-y`** so read errors are never silently skipped; output is also checked for error/resync warnings even on exit code 0), unlink `restoresymtable`, and unmount.
+     5. `/sbin/newfs -O <1|2>`, read-write mount, `/sbin/restore -r -f backup.dump` (**without `-y`** so read errors are never silently skipped; output is also checked for error/resync warnings even on exit code 0), unlink `restoresymtable`, restore original symlink `atime`/`mtime` via `utimensat(AT_SYMLINK_NOFOLLOW)` (compensating for OpenBSD `restore(8)` omitting symlink timestamps), and unmount.
      6. Independent `/sbin/fsck_ffs -fn`, actual FFS size check (`0 < after <= target < before`), read-only remount, and full SHA-256 + metadata tree comparison against the pre-shrink snapshot.
      7. Full device reload (`pm_device_load` + `pm_verify_reload`) and post-resize FFS probe.
      8. **Only after all checks pass** are `backup.dump`, `backup.info`, and the temporary directory removed.
@@ -66,8 +66,8 @@ This document describes the currently implemented resize and move behavior in OP
 ## 6. Tested Scope & Known Limitations
 
 - **Verified by automated tests:** image-backed `make test`, `make move-test`, `make resize-left-test`, `make bsd-shrink-test` (512 B and 4096 B sectors, sparse images up to 2 TiB), simulated multi-stage OpenBSD FFS shrink failure tests (space exhaustion, dump, `restore -t`, table write, `newfs`, `restore` without `-y`, warning-on-exit-0, `fsck_ffs -fn`, size mismatch, 1-byte SHA-256 corruption, metadata/flags/symlink/hardlink/mtime mismatches, reload failure), and read-only real-disk discovery (`sd0`/`sd1`).
-- **Hardware tests reported by operator on `sd1` (0.6.0-dev):** NetBSD FFSv2 shrink (`39.3 → 29.8 GiB`), FreeBSD UFS2 shrink (`54.1 → 39.8 GiB`), and FreeBSD UFS2 re-grow (`44.5 GiB`) passed program-side verification; independent offline `fsck` was not run separately on physical `sd1`.
+- **Hardware tests reported by operator on `sd1` (0.6.0-dev):** NetBSD FFSv2 shrink (`39.3 → 29.8 GiB`), FreeBSD UFS2 shrink (`54.1 → 39.8 GiB`), and FreeBSD UFS2 re-grow (`44.5 GiB`) passed program-side verification; on 2026-12-28 on physical ADATA `sd1`, OpenBSD partition SHRINK, partition moves, and `GPT 7` (`ffsv2`) GROW to `37,081,841,664 B` completed with GUI write and post-apply verification confirmation (independent offline `fsck` was not run separately on physical `sd1`).
 - **Remaining limitations:**
   - Multi-operation device plans are not atomic across power loss; interruptions after writes begin leave a reported partial state (`partial=1`).
-  - OpenBSD FFS shrink (`dump`/`newfs`/`restore`) is verified by unit and simulated-failure tests on persistent filesystems, not yet by a full privileged live-`vnd`/physical-disk run in this audit pass.
+  - OpenBSD FFS shrink (`dump`/`newfs`/`restore`) is verified by unit and simulated-failure tests and an operator-reported physical ADATA `sd1` run (GUI confirmation; no separate external `fsck` claimed).
   - Filesystems without safe OpenBSD shrink tools (XFS, Btrfs, HFS/HFS+, NILFS2, UDF, APFS, exFAT, f2fs) remain intentionally blocked from SHRINK.
