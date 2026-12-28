@@ -423,8 +423,10 @@ struct SimFfsState {
 	int restore_warn_on_ok;
 	int corrupt_after_restore;
 	int bad_after_size;
+	int skip_restore_sym;
 	int saw_restore_no_y;
 	int umount_calls;
+	int64_t restored_sym_mtime;
 	char last_mnt[512];
 };
 
@@ -454,6 +456,14 @@ sim_run_tool(char *const argv[], const char *cwd, char *out, size_t outlen,
 		return 0;
 	}
 	if (strcmp(tool, "/sbin/umount") == 0) {
+		if (st->umount_calls == 1) {
+			char sp[560];
+			struct stat sst;
+
+			snprintf(sp, sizeof sp, "%s/sym", argv[1]);
+			if (lstat(sp, &sst) == 0 && S_ISLNK(sst.st_mode))
+				st->restored_sym_mtime = (int64_t)sst.st_mtim.tv_sec;
+		}
 		st->umount_calls++;
 		cleanup_sample_tree(argv[1]);
 		return 0;
@@ -499,6 +509,12 @@ sim_run_tool(char *const argv[], const char *cwd, char *out, size_t outlen,
 			char sym[560];
 			snprintf(sym, sizeof sym, "%s/restoresymtable", cwd);
 			(void)write_small_file(sym, "sym", 0600);
+			if (!st->skip_restore_sym) {
+				snprintf(sym, sizeof sym, "%s/sym", cwd);
+				(void)unlink(sym);
+				/* Symuluje restore(8) OpenBSD: symlink z bieżącym mtime. */
+				(void)symlink("sub/a.txt", sym);
+			}
 		}
 		return 0;
 	}
@@ -663,6 +679,46 @@ ffs_shrink_recovery_tests(void)
 	    pm_ffs_tree_compare(&t1, &t2, err, sizeof err) != 0,
 	    "ffs-rec: wykryto brakujący plik");
 	pm_ffs_tree_free(&t2);
+
+	/* Regresja OpenBSD restore(8): symlink po restore ma bieżący mtime */
+	{
+		char sp[560], tp[560];
+		struct stat st_sym, st_tgt, st_dir_before, st_dir_after;
+
+		cleanup_sample_tree(d2);
+		populate_sample_tree(d2, 0, 0, 0, 0, 0, 0, 0);
+		snprintf(sp, sizeof sp, "%s/sym", d2);
+		snprintf(tp, sizeof tp, "%s/sub/a.txt", d2);
+		(void)unlink(sp);
+		(void)symlink("sub/a.txt", sp);
+		(void)stat(d2, &st_dir_before);
+		/* Bez przywrócenia czasu symlinku porównanie musi odrzucić mtime. */
+		check(pm_ffs_tree_snapshot(d2, &t2, err, sizeof err) == 0 &&
+		    pm_ffs_tree_compare(&t1, &t2, err, sizeof err) != 0 &&
+		    strstr(err, "mtime") != NULL,
+		    "ffs-rec: ścisła kontrola mtime wykrywa bieżący mtime symlinku");
+		pm_ffs_tree_free(&t2);
+		/* Przywrócenie czasów symlinków z migawki (AT_SYMLINK_NOFOLLOW). */
+		check(pm_ffs_tree_restore_symlink_times(d2, &t1, err,
+		    sizeof err) == 0 &&
+		    lstat(sp, &st_sym) == 0 && st_sym.st_mtim.tv_sec == 1700000000 &&
+		    lstat(tp, &st_tgt) == 0 && st_tgt.st_mtim.tv_sec == 1700000000 &&
+		    stat(d2, &st_dir_after) == 0 &&
+		    st_dir_after.st_mtim.tv_sec == st_dir_before.st_mtim.tv_sec &&
+		    pm_ffs_tree_snapshot(d2, &t2, err, sizeof err) == 0 &&
+		    pm_ffs_tree_compare(&t1, &t2, err, sizeof err) == 0,
+		    "ffs-rec: przywrócenie mtime symlinku bez ruszania celu i katalogu PASS");
+		pm_ffs_tree_free(&t2);
+		/* Odmowa gdy symlink zniknął lub został zastąpiony zwykłym plikiem. */
+		(void)unlink(sp);
+		check(pm_ffs_tree_restore_symlink_times(d2, &t1, err,
+		    sizeof err) != 0,
+		    "ffs-rec: brak odtworzonego symlinku zgłasza błąd");
+		(void)write_small_file(sp, "not-a-symlink", 0644);
+		check(pm_ffs_tree_restore_symlink_times(d2, &t1, err,
+		    sizeof err) != 0,
+		    "ffs-rec: odmowa utimensat gdy cel nie jest symlinkiem");
+	}
 	pm_ffs_tree_free(&t1);
 	cleanup_sample_tree(d1);
 	cleanup_sample_tree(d2);
@@ -779,13 +835,25 @@ ffs_shrink_recovery_tests(void)
 	    "ffs-sim: błąd weryfikacji granic (reload) zachowuje kopię dump");
 	cleanup_preserved_dump(preserved);
 
-	/* 3k. Pełny sukces -> dopiero wtedy dump jest usuwany */
+	/* 3k. Pełny sukces -> czasy symlinków przywrócone przed umount, dump usunięty */
 	memset(&sim, 0, sizeof sim);
 	check(pm_ffs_shrink_run_simulated("/var/tmp", "/dev/rsd9a", "/dev/sd9a",
 	    1, 64ULL << 20, 32ULL << 20, 4ULL << 20, &hooks, preserved,
 	    sizeof preserved, err, sizeof err) == 0 &&
-	    sim.saw_restore_no_y == 1 && preserved[0] == '\0',
-	    "ffs-sim: pełny sukces usuwa kopię dump dopiero po weryfikacji SHA-256/fsck/reload");
+	    sim.saw_restore_no_y == 1 &&
+	    sim.restored_sym_mtime == 1700000000 &&
+	    preserved[0] == '\0',
+	    "ffs-sim: pełny sukces przywraca mtime symlinku i usuwa dump dopiero po weryfikacji");
+
+	/* 3l. Brak symlinku po restore -> błąd przywracania mtime zachowuje dump */
+	memset(&sim, 0, sizeof sim);
+	sim.skip_restore_sym = 1;
+	check(pm_ffs_shrink_run_simulated("/var/tmp", "/dev/rsd9a", "/dev/sd9a",
+	    1, 64ULL << 20, 32ULL << 20, 4ULL << 20, &hooks, preserved,
+	    sizeof preserved, err, sizeof err) != 0 &&
+	    preserved[0] != '\0' && stat(preserved, &st) == 0,
+	    "ffs-sim: brak odtworzonego symlinku zachowuje kopię dump");
+	cleanup_preserved_dump(preserved);
 }
 
 

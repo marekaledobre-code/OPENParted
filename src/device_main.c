@@ -118,7 +118,7 @@ main(int argc, char **argv)
 	unveil("/usr/local/lib", "r");
 	unveil("/usr/local/share", "r");
 	unveil(NULL, NULL);
-	if (pledge("stdio rpath wpath cpath proc exec disklabel", NULL) == -1) {
+	if (pledge("stdio rpath wpath cpath proc exec disklabel fattr", NULL) == -1) {
 		fprintf(stderr, "pledge: %s\n", strerror(errno));
 		return 1;
 	}

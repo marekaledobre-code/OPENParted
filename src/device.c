@@ -2340,7 +2340,10 @@ ffs_tree_walk(const char *root, const char *rel, PmFfsTree *tree,
 	e.rdev = (S_ISCHR(st.st_mode) || S_ISBLK(st.st_mode)) ? st.st_rdev : 0;
 	e.size = (S_ISREG(st.st_mode) || S_ISLNK(st.st_mode)) ?
 	    (uint64_t)st.st_size : 0;
+	e.atime_sec = (int64_t)st.st_atim.tv_sec;
+	e.atime_nsec = st.st_atim.tv_nsec;
 	e.mtime_sec = (int64_t)st.st_mtim.tv_sec;
+	e.mtime_nsec = st.st_mtim.tv_nsec;
 	e.nlink = S_ISDIR(st.st_mode) ? 0 : st.st_nlink;
 	e.dev = st.st_dev;
 	e.ino = st.st_ino;
@@ -2544,6 +2547,64 @@ pm_ffs_tree_compare(const PmFfsTree *before, const PmFfsTree *after,
 			snprintf(err, errlen,
 			    "Weryfikacja FFS: niezgodny SHA-256 pliku '%s'",
 			    a->relpath);
+			return -1;
+		}
+	}
+	return 0;
+}
+
+int
+pm_ffs_tree_restore_symlink_times(const char *root, const PmFfsTree *before,
+    char *err, size_t errlen)
+{
+	size_t i;
+
+	if (root == NULL || root[0] == '\0' || before == NULL) {
+		snprintf(err, errlen,
+		    "SHRINK FFS: brak parametrów przywracania czasów symlinków");
+		return -1;
+	}
+	for (i = 0; i < before->count; i++) {
+		const PmFfsTreeEntry *e = &before->items[i];
+		char full[PATH_MAX];
+		struct stat st;
+		struct timespec ts[2];
+
+		if (!S_ISLNK(e->mode))
+			continue;
+		if (e->relpath == NULL || e->relpath[0] == '\0' ||
+		    e->relpath[0] == '/' || strcmp(e->relpath, ".") == 0) {
+			snprintf(err, errlen,
+			    "SHRINK FFS: nieprawidłowa ścieżka symlinku w migawce");
+			return -1;
+		}
+		if (snprintf(full, sizeof full, "%s/%s", root, e->relpath) >=
+		    (int)sizeof full) {
+			snprintf(err, errlen,
+			    "SHRINK FFS: ścieżka symlinku '%s' jest zbyt długa",
+			    e->relpath);
+			return -1;
+		}
+		if (lstat(full, &st) != 0) {
+			snprintf(err, errlen,
+			    "SHRINK FFS: brak odtworzonego symlinku '%s': %s",
+			    e->relpath, strerror(errno));
+			return -1;
+		}
+		if (!S_ISLNK(st.st_mode)) {
+			snprintf(err, errlen,
+			    "SHRINK FFS: obiekt '%s' po restore nie jest symlinkiem",
+			    e->relpath);
+			return -1;
+		}
+		ts[0].tv_sec = (time_t)e->atime_sec;
+		ts[0].tv_nsec = e->atime_nsec;
+		ts[1].tv_sec = (time_t)e->mtime_sec;
+		ts[1].tv_nsec = e->mtime_nsec;
+		if (utimensat(AT_FDCWD, full, ts, AT_SYMLINK_NOFOLLOW) != 0) {
+			snprintf(err, errlen,
+			    "SHRINK FFS: nie można przywrócić mtime symlinku '%s': %s",
+			    e->relpath, strerror(errno));
 			return -1;
 		}
 	}
@@ -2916,6 +2977,16 @@ ffs_shrink_restore_and_verify_ctx(PmFfsShrinkCtx *ctx,
 		return -1;
 	}
 	(void)unlink(symtab);
+
+	/*
+	 * OpenBSD restore(8) tworzy symlinki przez symlink(2) + lchown +
+	 * fchmodat(AT_SYMLINK_NOFOLLOW), ale nie przywraca ich atime/mtime.
+	 * Przywracamy dokładne czasy symlinków z migawki przed odmontowaniem,
+	 * zachowując pełną weryfikację mtime w pm_ffs_tree_compare().
+	 */
+	if (pm_ffs_tree_restore_symlink_times(ctx->mntdir, &ctx->before_snap,
+	    err, errlen) != 0)
+		return -1;
 
 	argv[0] = (char *)"/sbin/umount";
 	argv[1] = ctx->mntdir;

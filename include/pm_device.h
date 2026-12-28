@@ -62,7 +62,10 @@ typedef struct {
 	uint32_t flags;
 	dev_t rdev;
 	uint64_t size;
+	int64_t atime_sec;
+	long atime_nsec;
 	int64_t mtime_sec;
+	long mtime_nsec;
 	nlink_t nlink;
 	dev_t dev;
 	ino_t ino;
@@ -105,6 +108,8 @@ int pm_ffs_tree_snapshot(const char *root, PmFfsTree *tree, char *err,
     size_t errlen);
 int pm_ffs_tree_compare(const PmFfsTree *before, const PmFfsTree *after,
     char *err, size_t errlen);
+int pm_ffs_tree_restore_symlink_times(const char *root,
+    const PmFfsTree *before, char *err, size_t errlen);
 void pm_ffs_tree_free(PmFfsTree *tree);
 
 /* Potok FFS SHRINK z wstrzykiwanymi hakami (testy symulowanych awarii). */
