@@ -554,6 +554,80 @@ test_mounts_and_devs(void)
 		free_parts(&info);
 	}
 
+	/* Mapowanie źródeł montowania na partycje GPT + zagnieżdżony disklabel */
+	{
+		PmDisk g;
+		PmPartition *efi, *cont, *other, *pa, *pb, *pd, *pl;
+
+		memset(&g, 0, sizeof g);
+		strlcpy(g.name, "sd0", sizeof g.name);
+		g.scheme = PM_SCHEME_GPT;
+		g.sector_size = 512;
+
+		efi = pm_disk_add_part(&g, PM_KIND_GPT);
+		strlcpy(efi->id, "GPT 1", sizeof efi->id);
+		strlcpy(efi->type, "EFI Sys", sizeof efi->type);
+		efi->dev_letter = 'i';
+
+		cont = pm_disk_add_part(&g, PM_KIND_GPT);
+		strlcpy(cont->id, "GPT 2", sizeof cont->id);
+		strlcpy(cont->type, "OpenBSD", sizeof cont->type);
+		cont->has_label = 1;
+
+		pa = pm_part_add_child(cont, PM_KIND_LABEL);
+		strlcpy(pa->id, "sd0a", sizeof pa->id);
+		pa->index = 0;
+
+		pb = pm_part_add_child(cont, PM_KIND_LABEL);
+		strlcpy(pb->id, "sd0b", sizeof pb->id);
+		pb->index = 1;
+
+		pd = pm_part_add_child(cont, PM_KIND_LABEL);
+		strlcpy(pd->id, "sd0d", sizeof pd->id);
+		pd->index = 3;
+
+		pl = pm_part_add_child(cont, PM_KIND_LABEL);
+		strlcpy(pl->id, "sd0l", sizeof pl->id);
+		pl->index = 11;
+
+		other = pm_disk_add_part(&g, PM_KIND_GPT);
+		strlcpy(other->id, "GPT 3", sizeof other->id);
+		strlcpy(other->type, "Linux", sizeof other->type);
+
+		/* Wiele zamontowanych partycji + równoważna ścieżka surowa /dev/rsd0l */
+		CHECK(pm_apply_mount_info(&g, "/dev/sd0a", "ffs", "/", 0) == 1);
+		CHECK(pm_apply_mount_info(&g, "/dev/rsd0l", "ffs", "/home", 0) == 1);
+		CHECK(pm_apply_mount_info(&g, "/dev/sd0d", "ffs", "/tmp", 0) == 1);
+		CHECK(pm_apply_mount_info(&g, "/dev/sd0i", "msdos", "/mnt/efi", 0) == 1);
+		/* Idempotentność (bez duplikatów i wiszących przecinków) */
+		CHECK(pm_apply_mount_info(&g, "/dev/sd0a", "ffs", "/", 0) == 1);
+		/* Brak dopasowania: nieistniejąca litera, inny dysk, mfs, brak litery */
+		CHECK(pm_apply_mount_info(&g, "/dev/sd0f", "ffs", "/usr", 0) == 1);
+		CHECK(pm_apply_mount_info(&g, "/dev/sd0h", "ffs", "/usr/local", 0) == 1);
+		CHECK(pm_apply_mount_info(&g, "/dev/sd1a", "ffs", "/other", 0) == 0);
+		CHECK(pm_apply_mount_info(&g, "mfs:123", "mfs", "/ram", 0) == 0);
+		CHECK(pm_apply_mount_info(&g, "/dev/sd0", "ffs", "/whole", 0) == 0);
+
+		/* Brak sztucznych partycji; kontener GPT NIE dostaje mountu potomka */
+		CHECK(g.part_count == 3);
+		CHECK(cont->child_count == 4);
+		CHECK(strcmp(cont->mount, "") == 0);
+		CHECK(strcmp(pa->mount, "/") == 0);
+		CHECK(strcmp(pl->mount, "/home") == 0);
+		CHECK(strcmp(pd->mount, "/tmp") == 0);
+		CHECK(strcmp(pb->mount, "") == 0);
+		CHECK(strcmp(efi->mount, "/mnt/efi") == 0);
+		CHECK(strcmp(other->mount, "") == 0);
+		CHECK(strcmp(g.mounts,
+		    "a:/, l:/home, d:/tmp, i:/mnt/efi, f:/usr, h:/usr/local") == 0);
+
+		pm_disk_clear_mounts(&g);
+		CHECK(g.mounts[0] == '\0');
+		CHECK(pa->mount[0] == '\0' && pl->mount[0] == '\0' &&
+		    pd->mount[0] == '\0' && efi->mount[0] == '\0');
+		free_parts(&g);
+	}
+
 	CHECK(pm_dev_to_disk("/dev/sd0a", name, sizeof name, letter,
 	    sizeof letter) == 0);
 	CHECK(strcmp(name, "sd0") == 0);

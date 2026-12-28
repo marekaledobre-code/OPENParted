@@ -434,14 +434,19 @@ add_sysctl_disknames(PmDiskList *list)
 }
 
 static int
-apply_mounts(PmDiskList *list)
+apply_mounts(PmDiskList *list, int allow_add)
 {
 	struct statfs *mnt = NULL;
 	int count, i, applied = 0;
+	size_t d;
 
 	count = getmntinfo(&mnt, MNT_NOWAIT);
 	if (count <= 0)
 		return -1;
+	if (!allow_add) {
+		for (d = 0; d < list->count; d++)
+			pm_disk_clear_mounts(&list->disks[d]);
+	}
 	for (i = 0; i < count; i++) {
 		char dname[PM_NAME_LEN], letter[4];
 		PmDisk *disk;
@@ -453,13 +458,12 @@ apply_mounts(PmDiskList *list)
 		    letter, sizeof letter) != 0)
 			continue;
 		disk = pm_disklist_find(list, dname);
-		if (disk == NULL)
+		if (disk == NULL && allow_add)
 			disk = pm_disklist_add_named(list, dname);
 		if (disk == NULL)
 			continue;
-		if (mnt[i].f_blocks > 0) {
+		if (mnt[i].f_blocks > 0)
 			size = mnt[i].f_blocks * (uint64_t)mnt[i].f_bsize;
-		}
 		if (pm_apply_mount_info(disk, mnt[i].f_mntfromname,
 		    mnt[i].f_fstypename, mnt[i].f_mntonname, size))
 			applied++;
@@ -530,7 +534,7 @@ pm_detect_real(PmDiskList *list, char *err, size_t errlen)
 
 	add_sysctl_disknames(list);
 
-	if (apply_mounts(list) < 0)
+	if (apply_mounts(list, 1) < 0)
 		note_append(list->note, sizeof list->note,
 		    "Nie udało się odczytać listy mountów: %s.",
 		    strerror(errno));
@@ -539,7 +543,7 @@ pm_detect_real(PmDiskList *list, char *err, size_t errlen)
 		pthread_t worker;
 		void *result;
 
-		/* Each probe owns one slot. Finish both before applying mounts. */
+		/* Each probe owns one slot. Finish both before attaching labels. */
 		if (i + 1 < list->count && pthread_create(&worker, NULL,
 		    probe_worker, &list->disks[i + 1]) == 0) {
 			helper_used |= probe_layout(&list->disks[i]);
@@ -550,16 +554,21 @@ pm_detect_real(PmDiskList *list, char *err, size_t errlen)
 			helper_used |= probe_layout(&list->disks[i]);
 		}
 	}
-	if (helper_used)
-		(void)apply_mounts(list);
+	(void)helper_used;
+
+	for (i = 0; i < list->count; i++) {
+		PmDisk *disk = &list->disks[i];
+
+		(void)pm_attach_disklabel(disk);
+		pm_disk_finalize_geometry(disk);
+	}
+	/* Mapuj rzeczywiste punkty montowania po podpięciu disklabel i aliasów. */
+	(void)apply_mounts(list, 0);
 
 	for (i = 0; i < list->count; i++) {
 		PmDisk *disk = &list->disks[i];
 		size_t j;
 		int mount_only = 1;
-
-		(void)pm_attach_disklabel(disk);
-		pm_disk_finalize_geometry(disk);
 		for (j = 0; j < disk->part_count; j++) {
 			if (!disk->parts[j].from_mount) {
 				mount_only = 0;
@@ -647,26 +656,29 @@ pm_detect_device(const char *name, PmDiskList *list, char *err, size_t errlen)
 	pm_disklist_clear(&boot);
 
 	(void)probe_layout(disk);
-
-	/* Mounty dokładnie tego dysku. */
-	count = getmntinfo(&mnt, MNT_NOWAIT);
-	for (i = 0; i < count; i++) {
-		char dname[PM_NAME_LEN], letter[4];
-		uint64_t size = 0;
-
-		if (strncmp(mnt[i].f_mntfromname, "/dev/", 5) != 0)
-			continue;
-		if (pm_dev_to_disk(mnt[i].f_mntfromname, dname, sizeof dname,
-		    letter, sizeof letter) != 0 || strcmp(dname, name) != 0)
-			continue;
-		if (mnt[i].f_blocks > 0)
-			size = mnt[i].f_blocks * (uint64_t)mnt[i].f_bsize;
-		(void)pm_apply_mount_info(disk, mnt[i].f_mntfromname,
-		    mnt[i].f_fstypename, mnt[i].f_mntonname, size);
-	}
-
 	(void)pm_attach_disklabel(disk);
 	pm_disk_finalize_geometry(disk);
+
+	/* Mounty dokładnie tego dysku (po podpięciu disklabel i aliasów). */
+	count = getmntinfo(&mnt, MNT_NOWAIT);
+	if (count >= 0) {
+		pm_disk_clear_mounts(disk);
+		for (i = 0; i < count; i++) {
+			char dname[PM_NAME_LEN], letter[4];
+			uint64_t size = 0;
+
+			if (strncmp(mnt[i].f_mntfromname, "/dev/", 5) != 0)
+				continue;
+			if (pm_dev_to_disk(mnt[i].f_mntfromname, dname,
+			    sizeof dname, letter, sizeof letter) != 0 ||
+			    strcmp(dname, name) != 0)
+				continue;
+			if (mnt[i].f_blocks > 0)
+				size = mnt[i].f_blocks * (uint64_t)mnt[i].f_bsize;
+			(void)pm_apply_mount_info(disk, mnt[i].f_mntfromname,
+			    mnt[i].f_fstypename, mnt[i].f_mntonname, size);
+		}
+	}
 	{
 		char verr[PM_NOTE_LEN];
 

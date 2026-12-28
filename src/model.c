@@ -1838,13 +1838,135 @@ pm_apply_mount(PmDisk *disk, const char *device, const char *fstype,
 	return 1;
 }
 
+static int
+mount_list_contains(const char *list, const char *item)
+{
+	const char *p = list;
+	size_t ilen;
+
+	if (list == NULL || item == NULL || item[0] == '\0')
+		return 0;
+	ilen = strlen(item);
+	while (*p != '\0') {
+		const char *end;
+		size_t len;
+
+		while (*p == ' ' || *p == '\t' || *p == ',')
+			p++;
+		if (*p == '\0')
+			break;
+		end = strchr(p, ',');
+		if (end == NULL)
+			end = p + strlen(p);
+		len = (size_t)(end - p);
+		while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t'))
+			len--;
+		if (len == ilen && memcmp(p, item, ilen) == 0)
+			return 1;
+		p = end;
+	}
+	return 0;
+}
+
+static void
+mount_list_append(char *dst, size_t dstlen, const char *item)
+{
+	size_t used;
+
+	if (dst == NULL || dstlen == 0 || item == NULL || item[0] == '\0')
+		return;
+	if (mount_list_contains(dst, item))
+		return;
+	used = strlen(dst);
+	if (used != 0 && used + 2 < dstlen)
+		strlcat(dst, ", ", dstlen);
+	strlcat(dst, item, dstlen);
+}
+
+static PmPartition *
+find_mount_target(PmDisk *disk, char letter)
+{
+	size_t i, j;
+
+	if (disk == NULL || letter < 'a' || letter > 'p')
+		return NULL;
+	if (letter == 'c') {
+		char whole[PM_NAME_LEN];
+
+		snprintf(whole, sizeof whole, "%sc", disk->name);
+		for (i = 0; i < disk->part_count; i++) {
+			PmPartition *p = &disk->parts[i];
+
+			if (p->has_label || p->child_count > 0 ||
+			    pm_is_openbsd_container(p) ||
+			    pm_is_mbr_extended(p))
+				continue;
+			if (p->dev_letter == 'c' ||
+			    strcmp(p->id, whole) == 0 ||
+			    strcmp(p->id, "c") == 0)
+				return p;
+		}
+		return NULL;
+	}
+	/* Najpierw rzeczywiste partycje OpenBSD disklabel (zagnieżdżone i główne). */
+	for (i = 0; i < disk->part_count; i++) {
+		PmPartition *p = &disk->parts[i];
+
+		if (p->kind == PM_KIND_LABEL &&
+		    pm_partition_device_letter(p) == letter)
+			return p;
+		for (j = 0; j < p->child_count; j++) {
+			PmPartition *c = &p->children[j];
+
+			if (c->kind == PM_KIND_LABEL &&
+			    pm_partition_device_letter(c) == letter)
+				return c;
+		}
+	}
+	/* Następnie partycje GPT/MBR/logiczne z aliasem litery (nigdy kontener). */
+	for (i = 0; i < disk->part_count; i++) {
+		PmPartition *p = &disk->parts[i];
+
+		if (pm_is_mbr_extended(p)) {
+			for (j = 0; j < p->child_count; j++) {
+				PmPartition *c = &p->children[j];
+
+				if (c->kind == PM_KIND_LOGICAL &&
+				    pm_partition_device_letter(c) == letter)
+					return c;
+			}
+			continue;
+		}
+		if (p->has_label || p->child_count > 0 ||
+		    pm_is_openbsd_container(p))
+			continue;
+		if (pm_partition_device_letter(p) == letter)
+			return p;
+	}
+	return NULL;
+}
+
+void
+pm_disk_clear_mounts(PmDisk *disk)
+{
+	size_t i, j;
+
+	if (disk == NULL)
+		return;
+	disk->mounts[0] = '\0';
+	for (i = 0; i < disk->part_count; i++) {
+		disk->parts[i].mount[0] = '\0';
+		for (j = 0; j < disk->parts[i].child_count; j++)
+			disk->parts[i].children[j].mount[0] = '\0';
+	}
+}
+
 int
 pm_apply_mount_info(PmDisk *disk, const char *device, const char *fstype,
     const char *mountpoint, uint64_t size)
 {
 	char dname[PM_NAME_LEN], letter[4];
 	char entry[PM_TEXT_LEN];
-	size_t used;
 
 	(void)fstype;
 	if (disk == NULL || device == NULL)
@@ -1852,17 +1974,21 @@ pm_apply_mount_info(PmDisk *disk, const char *device, const char *fstype,
 	if (pm_dev_to_disk(device, dname, sizeof dname, letter,
 	    sizeof letter) != 0 || strcmp(dname, disk->name) != 0)
 		return 0;
+	if (letter[0] == '\0')
+		return 0;
 	if (letter[0] == 'c' && size != 0) {
 		disk->size = size;
 		disk->size_known = 1;
 	}
 	if (mountpoint != NULL && mountpoint[0] != '\0') {
+		PmPartition *target;
+
 		snprintf(entry, sizeof entry, "%s:%s", letter, mountpoint);
-		used = strlen(disk->mounts);
-		if (used != 0 && used + 2 < sizeof disk->mounts)
-			strlcat(disk->mounts, ", ", sizeof disk->mounts);
-		if (strstr(disk->mounts, entry) == NULL)
-			strlcat(disk->mounts, entry, sizeof disk->mounts);
+		mount_list_append(disk->mounts, sizeof disk->mounts, entry);
+		target = find_mount_target(disk, letter[0]);
+		if (target != NULL)
+			mount_list_append(target->mount, sizeof target->mount,
+			    mountpoint);
 	}
 	return 1;
 }

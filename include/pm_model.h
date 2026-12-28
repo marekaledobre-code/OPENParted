@@ -181,11 +181,12 @@ int pm_adopt_foreign_label_entries(PmDisk *disk);
 int pm_apply_mount(PmDisk *disk, const char *device, const char *fstype,
     const char *mountpoint, uint64_t size);
 
-/* Jak pm_apply_mount, ale NIE tworzy zastępczych partycji: zapisuje tylko
- * rozmiar całego nośnika (litera c) i tekstową listę mountów. Służy do
- * wykrywania dysków; prawdziwe partycje pochodzą wyłącznie z fdisk/disklabel. */
+/* Jak pm_apply_mount, ale NIE tworzy zastępczych partycji: zapisuje rozmiar
+ * całego nośnika (litera c), listę mountów dysku oraz przypisuje punkt
+ * montowania do dopasowanej istniejącej partycji (bez kontenera GPT/MBR). */
 int pm_apply_mount_info(PmDisk *disk, const char *device, const char *fstype,
     const char *mountpoint, uint64_t size);
+void pm_disk_clear_mounts(PmDisk *disk);
 
 /* "/dev/sd0a" lub "sd0a" -> "sd0" + "a". Zwraca 0 lub -1. */
 int pm_dev_to_disk(const char *dev, char *disk_name, size_t disk_len,

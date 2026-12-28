@@ -576,7 +576,7 @@ collect_model_mounts(PmDisk *disk, char *err, size_t errlen)
 		snprintf(err, errlen, "Brak modelu do sprawdzenia mountów");
 		return -1;
 	}
-	disk->mounts[0] = '\0';
+	pm_disk_clear_mounts(disk);
 	count = getmntinfo(&mnt, MNT_NOWAIT);
 	if (count <= 0) {
 		snprintf(err, errlen, "Nie można odczytać listy mountów: %s",
