@@ -758,6 +758,9 @@ ffs_shrink_recovery_tests(void)
 	    strstr(err, preserved) != NULL &&
 	    strstr(err, "brak automatycznego cofania") != NULL,
 	    "ffs-sim: błąd zapisu tablicy zachowuje dump i podaje dokładną ścieżkę");
+	check(strstr(err, "tablica partycji w nieznanym stanie") != NULL &&
+	    strstr(err, "niezmieniona") == NULL,
+	    "ffs-sim: błąd zapisu tablicy zgłasza nieznany stan tablicy");
 	cleanup_preserved_dump(preserved);
 
 	/* 3d. Błąd newfs -> kopia zachowana */

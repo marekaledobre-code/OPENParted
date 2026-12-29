@@ -1271,6 +1271,7 @@
 	{ "symulacja: walidacja DELETE w podglądzie", "simulation: DELETE validation in preview" },
 	{ "szczegóły partycji disklabel: %s", "partition details disklabel: %s" },
 	{ "szerokość okna >= 900", "window width >= 900" },
+	{ "tablica partycji w nieznanym stanie (możliwy częściowy zapis); newfs nieuruchomiony", "partition table in unknown state (write may be partial); newfs not started" },
 	{ "tryb demo: menu Operacje widoczne (zapis wyłączony)", "demo mode: Operations menu visible (writing disabled)" },
 	{ "tryb diagnostyczny: menu Operacje widoczne (zapis wyłączony)", "diagnostic mode: Operations menu visible (writing disabled)" },
 	{ "tryb menedżera: dostępność CREATE zgodna z odczytem i mountami", "manager mode: CREATE availability consistent with reading and mounts" },

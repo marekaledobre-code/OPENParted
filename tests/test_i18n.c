@@ -147,6 +147,20 @@ main(void)
 		    "rollback — verified dump copy preserved in "
 		    "/var/tmp/backup.dump") != 0)
 			return 19;
+		snprintf(left_msg, sizeof left_msg,
+		    "SHRINK FFS nie powiódł się (EIO); stan: "
+		    "tablica partycji w nieznanym stanie (możliwy częściowy zapis); "
+		    "newfs nieuruchomiony; "
+		    "brak automatycznego cofania — zweryfikowana kopia dump "
+		    "zachowana w /var/tmp/backup.dump");
+		pm_tr_buffer(left_msg, sizeof left_msg);
+		if (strcmp(left_msg,
+		    "SHRINK FFS failed (EIO); state: "
+		    "partition table in unknown state (write may be partial); "
+		    "newfs not started; "
+		    "no automatic rollback — verified dump copy preserved in "
+		    "/var/tmp/backup.dump") != 0)
+			return 20;
 	}
 	if (pm_language_save(PM_LANG_PL) != 0)
 		return 4;

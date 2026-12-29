@@ -2655,6 +2655,9 @@ ffs_shrink_stage_state(PmFfsShrinkStage stage)
 	switch (stage) {
 	case PM_FFS_STAGE_DUMP_VERIFIED:
 		return "tablica partycji niezmieniona; źródłowy FFS nienaruszony";
+	case PM_FFS_STAGE_TABLE_WRITING:
+		return "tablica partycji w nieznanym stanie (możliwy częściowy zapis); "
+		    "newfs nieuruchomiony";
 	case PM_FFS_STAGE_TABLE_WRITTEN:
 		return "tablica partycji zapisana; nowy FFS nieutworzony";
 	case PM_FFS_STAGE_NEWFS_DONE:
@@ -3076,6 +3079,7 @@ pm_ffs_shrink_run_simulated(const char *bdir, const char *partpath,
 	    ffs2, before_bytes, target_bytes, used_bytes, hooks, err,
 	    errlen) != 0)
 		return -1;
+	ctx.stage = PM_FFS_STAGE_TABLE_WRITING;
 	if (hooks != NULL && hooks->write_table != NULL) {
 		if (hooks->write_table(hooks->ctx, err, errlen) != 0)
 			goto fail;
@@ -3590,6 +3594,8 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 	 * zapis się nie udał, stan nośnika trzeba uznać za niepewny.
 	 */
 	apply_partial = 1;
+	if (ffs_shrink.active)
+		ffs_shrink.stage = PM_FFS_STAGE_TABLE_WRITING;
 	if (pm_image_write_fd(fd, &final, final.size, err, errlen) != 0) {
 		fail_rc = 6;
 		goto fail;
