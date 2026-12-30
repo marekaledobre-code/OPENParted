@@ -102,9 +102,9 @@ main(void)
 	    strcmp(pm_tr("Nowa partycja"), "New partition") != 0 ||
 	    strcmp(pm_tr("Kolejka operacji"), "Operation queue") != 0 ||
 	    strcmp(pm_tr("Wykonywanie planu"), "Executing plan") != 0 ||
-	    strstr(pm_tr("Wersja 0.6.0-dev · urządzenie · doas"), "0.6.0-dev") == NULL ||
-	    strcmp(pm_tr("Menedżer partycji OpenBSD 0.6.0-dev"),
-	        "OpenBSD Partition Manager 0.6.0-dev") != 0 ||
+	    strstr(pm_tr("Wersja 0.6.0 · urządzenie · doas"), "0.6.0") == NULL ||
+	    strcmp(pm_tr("Menedżer partycji OpenBSD 0.6.0"),
+	        "OpenBSD Partition Manager 0.6.0") != 0 ||
 	    strcmp(pm_tr("Powiększanie w lewo"), "Grow left") != 0 ||
 	    strstr(pm_tr("%s\nAktualny rozmiar: %s\nMinimum geometryczne: %s\n"
 	        "Maksymalny dostępny rozmiar: %s\n%s\n"

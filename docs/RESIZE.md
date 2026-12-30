@@ -1,8 +1,8 @@
-# RESIZE, MOVE, GROW, SHRINK, and RESIZE LEFT (0.6.0-dev)
+# RESIZE, MOVE, GROW, SHRINK, and RESIZE LEFT (0.6.0)
 
 *Polish version: [RESIZE.pl.md](RESIZE.pl.md)*
 
-This document describes the currently implemented resize and move behavior in OPENParted `0.6.0-dev` on OpenBSD 8.0 amd64, including execution order, verification, recovery rules, and known limitations. Statements below reflect implemented code and executed tests; untested hardware paths are explicitly marked as such.
+This document describes the currently implemented resize and move behavior in OPENParted `0.6.0` on OpenBSD 8.0 amd64, including execution order, verification, recovery rules, and known limitations. Statements below reflect implemented code and executed tests; untested hardware paths are explicitly marked as such.
 
 ## 1. Capability Matrix
 
@@ -66,7 +66,7 @@ This document describes the currently implemented resize and move behavior in OP
 ## 6. Tested Scope & Known Limitations
 
 - **Verified by automated tests:** image-backed `make test`, `make move-test`, `make resize-left-test`, `make bsd-shrink-test` (512 B and 4096 B sectors, sparse images up to 2 TiB), simulated multi-stage OpenBSD FFS shrink failure tests (space exhaustion, dump, `restore -t`, table write, `newfs`, `restore` without `-y`, warning-on-exit-0, `fsck_ffs -fn`, size mismatch, 1-byte SHA-256 corruption, metadata/flags/symlink/hardlink/mtime mismatches, reload failure), and read-only real-disk discovery (`sd0`/`sd1`).
-- **Hardware tests reported by operator on `sd1` (0.6.0-dev):** NetBSD FFSv2 shrink (`39.3 → 29.8 GiB`), FreeBSD UFS2 shrink (`54.1 → 39.8 GiB`), and FreeBSD UFS2 re-grow (`44.5 GiB`) passed program-side verification; on 2026-12-28 on physical ADATA `sd1`, OpenBSD partition SHRINK, partition moves, and `GPT 7` (`ffsv2`) GROW to `37,081,841,664 B` completed with GUI write and post-apply verification confirmation (independent offline `fsck` was not run separately on physical `sd1`).
+- **Hardware tests reported by operator on `sd1` (0.6.0):** NetBSD FFSv2 shrink (`39.3 → 29.8 GiB`), FreeBSD UFS2 shrink (`54.1 → 39.8 GiB`), and FreeBSD UFS2 re-grow (`44.5 GiB`) passed program-side verification; on 2026-12-28 on physical ADATA `sd1`, OpenBSD partition SHRINK, partition moves, and `GPT 7` (`ffsv2`) GROW to `37,081,841,664 B` completed with GUI write and post-apply verification confirmation (independent offline `fsck` was not run separately on physical `sd1`).
 - **Remaining limitations:**
   - Multi-operation device plans are not atomic across power loss; interruptions after writes begin leave a reported partial state (`partial=1`).
   - OpenBSD FFS shrink (`dump`/`newfs`/`restore`) is verified by unit and simulated-failure tests and an operator-reported physical ADATA `sd1` run (GUI confirmation; no separate external `fsck` claimed).

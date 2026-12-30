@@ -1,8 +1,8 @@
-# RESIZE, MOVE, GROW, SHRINK i RESIZE LEFT (0.6.0-dev)
+# RESIZE, MOVE, GROW, SHRINK i RESIZE LEFT (0.6.0)
 
 *Wersja angielska: [RESIZE.md](RESIZE.md)*
 
-Dokument opisuje bieżące zachowanie operacji zmiany rozmiaru i przenoszenia partycji w OPENParted `0.6.0-dev` na OpenBSD 8.0 amd64: kolejność etapów, weryfikację, zasady odzyskiwania i znane ograniczenia. Opisy odpowiadają rzeczywistemu kodowi i wykonanym testom; ścieżki niezweryfikowane sprzętowo są wyraźnie zaznaczone.
+Dokument opisuje bieżące zachowanie operacji zmiany rozmiaru i przenoszenia partycji w OPENParted `0.6.0` na OpenBSD 8.0 amd64: kolejność etapów, weryfikację, zasady odzyskiwania i znane ograniczenia. Opisy odpowiadają rzeczywistemu kodowi i wykonanym testom; ścieżki niezweryfikowane sprzętowo są wyraźnie zaznaczone.
 
 ## 1. Macierz obsługiwanych systemów plików
 
@@ -60,5 +60,5 @@ Dokument opisuje bieżące zachowanie operacji zmiany rozmiaru i przenoszenia pa
 ## 6. Zakres testów i znane ograniczenia
 
 - **Potwierdzone testami automatycznymi:** `make test`, `make move-test`, `make resize-left-test`, `make bsd-shrink-test` (sektory 512 B i 4096 B, obrazy sparse do 2 TiB), symulowane awarie wszystkich etapów OpenBSD FFS SHRINK (brak miejsca, `dump`, `restore -t`, zapis tablicy, `newfs`, `restore` bez `-y`, ostrzeżenie przy exit 0, `fsck_ffs -fn`, rozmiar, 1-bajtowe uszkodzenie SHA-256, metadane/flagi/linki/mtime, reload) oraz odczyt `sd0`/`sd1` bez zapisu.
-- **Testy sprzętowe zgłoszone przez operatora na `sd1` (0.6.0-dev):** NetBSD FFSv2 SHRINK (`39.3 → 29.8 GiB`), FreeBSD UFS2 SHRINK (`54.1 → 39.8 GiB`) i ponowny GROW (`44.5 GiB`) przeszły weryfikację programu; 2026-12-28 na fizycznym dysku ADATA `sd1` wykonano SHRINK partycji OpenBSD, przesunięcia partycji oraz GROW `GPT 7` (`ffsv2`) do `37 081 841 664 B` z potwierdzeniem zapisu i weryfikacji w GUI (osobnej niezależnej kontroli `fsck` na fizycznym `sd1` nie wykonywano).
+- **Testy sprzętowe zgłoszone przez operatora na `sd1` (0.6.0):** NetBSD FFSv2 SHRINK (`39.3 → 29.8 GiB`), FreeBSD UFS2 SHRINK (`54.1 → 39.8 GiB`) i ponowny GROW (`44.5 GiB`) przeszły weryfikację programu; 2026-12-28 na fizycznym dysku ADATA `sd1` wykonano SHRINK partycji OpenBSD, przesunięcia partycji oraz GROW `GPT 7` (`ffsv2`) do `37 081 841 664 B` z potwierdzeniem zapisu i weryfikacji w GUI (osobnej niezależnej kontroli `fsck` na fizycznym `sd1` nie wykonywano).
 - **Pozostałe ograniczenia:** brak transakcyjności wieloetapowych planów urządzenia przy utracie zasilania (`partial=1`); ścieżka OpenBSD FFS SHRINK jest zweryfikowana testami jednostkowymi i symulowanych awarii oraz testem fizycznym na ADATA `sd1` zgłoszonym przez operatora (potwierdzenie w GUI, bez osobnego zewnętrznego `fsck`).

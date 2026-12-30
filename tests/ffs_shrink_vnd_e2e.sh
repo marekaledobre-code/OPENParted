@@ -12,7 +12,7 @@ export PATH
 umask 077
 
 REPO=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-EXPECTED_BRANCH="${EXPECTED_BRANCH:-optimize-0.6}"
+EXPECTED_BRANCH="${EXPECTED_BRANCH:-main}"
 WORK_BASE="${OPENPARTED_E2E_WORK_BASE:-$REPO/tests/out/ffs-shrink-e2e}"
 FFS_VERSIONS="1 2"
 SHRINK_MIB=32
@@ -332,11 +332,11 @@ check_prerequisites() {
 	if [ -x "$REPO/bin/pm-device-backend" ]; then
 		_ver=$("$REPO/bin/pm-device-backend" --version 2>/dev/null || true)
 		case "$_ver" in
-			*0.6.0-dev*)
+			*0.6.0*)
 				echo "PREQ OK   pm-device-backend version: $_ver"
 				;;
 			*)
-				echo "PREQ FAIL pm-device-backend version mismatch: '${_ver:-unknown}' (expected 0.6.0-dev)"
+				echo "PREQ FAIL pm-device-backend version mismatch: '${_ver:-unknown}' (expected 0.6.0)"
 				_fail=1
 				;;
 		esac

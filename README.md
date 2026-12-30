@@ -1,13 +1,16 @@
-# OPENParted 0.6.0-dev
+# OPENParted 0.6.0
 
 > [!NOTE]
 > **Latest development work:** The [`optimize-0.6`](https://github.com/marekaledobre-code/OPENParted/tree/optimize-0.6) branch contains the latest development work and fixes, but it is an experimental version intended for testing.
+
+> [!NOTE]
+> **Experimental project:** OPENParted is an independent, experimental open-source partition manager for OpenBSD. Always keep verified backups on a separate medium before modifying physical disks. Ongoing development work continues on [`optimize-0.6`](https://github.com/marekaledobre-code/OPENParted/tree/optimize-0.6).
 
 OPENParted is an independent open-source project for OpenBSD. It is not an official OpenBSD project.
 
 OPENParted is a native C11 GTK3/Cairo partition manager for OpenBSD. It displays MBR, GPT and OpenBSD disklabel layouts, plans changes in a queue, previews the resulting layout, and applies a validated plan to a disk image or a device through a privileged backend. The GUI runs as a regular user.
 
-## What's new in 0.6.0-dev (development)
+## What's new in 0.6.0
 
 - **RESIZE LEFT (single-APPLY `MOVE + GROW`)**: shift a partition start left into adjacent free space and grow the filesystem in one queued operation and one `APPLY`, with EN/PL GUI previews and stage reporting.
 - **NetBSD FFSv1 native SHRINK**: in-place shrinking via ported `resize_netbsd` with pre-check, relocation, post-shrink integrity/size verification, and partition boundary shrink. Fixed 4096 B sector size handling, partial cylinder-group geometry, and legacy superblock field sync in `resize_netbsd`.
@@ -16,6 +19,10 @@ OPENParted is a native C11 GTK3/Cairo partition manager for OpenBSD. It displays
 - **FreeBSD formatter and 4096 B sector fixes**: corrected FreeBSD UFS1/UFS2 `maxblkspercg` default (preventing excessive CG counts and `ENOSPC` on large partitions), added O(1) sparse formatting mode to `newfs_netbsd`/`newfs_freebsd`, improved `run_tool` tail error reporting, and verified 512 B and 4096 B sector layouts.
 - **Large sparse image tests up to 2 TiB**: verified O(1) sparse multi-CG shrinking up to 2 TiB → 1 TiB for NetBSD FFSv2 and FreeBSD UFS2, and 1 TiB → 512 GiB for FreeBSD UFS1, plus 100 GiB FreeBSD UFS1/UFS2 formatting and GROW.
 - **Physical-device improvements**: accurate EN/PL diagnostics when `/usr/local/sbin/openparted` tools are missing or a filesystem signature is unconfirmed, aligned `ffs_size <= size` confirmation in `pm-priv-helper` client, 4096 B sector-aligned bounce reads in `migrate_bsd_ufs` for OpenBSD raw character devices (`/dev/rsd*`), and a workspace directory selector for offline BSD SHRINK in device mode.
+- **OpenBSD FFS SHRINK hardening & recovery (with contributions from Graham Perrin, PR #2)**:
+  - Reports uncertain/partial states cleanly on partition-table write failure (`PM_FFS_STAGE_TABLE_WRITING`, PR #2 by Graham Perrin), `newfs` failure (`PM_FFS_STAGE_NEWFS_STARTED`), and `restore` failure (`PM_FFS_STAGE_RESTORE_STARTED`), with complete EN/PL translations and `partial=1` reporting without fake automatic rollback.
+  - Enforces a persistent backup directory policy outside `/tmp`, `/var/tmp` (a symlink to `../tmp` on OpenBSD 8.0, wiped at boot by `/etc/rc` and pruned by `/etc/daily`), symlinks resolving into temporary directories, volatile/read-only filesystems, and the target filesystem itself; closes backup-directory symlink-swap TOCTOU with a pinned `O_NOFOLLOW | O_DIRECTORY` descriptor and `mkdirat(2)`, prefers a separate physical disk, and removes silent fallback to `/var/tmp`.
+  - Preserves original symlink `atime`/`mtime` via `utimensat(AT_SYMLINK_NOFOLLOW)` after `/sbin/restore -r`, maps live kernel mount points from `getmntinfo(3)` onto partitions in the GUI, avoids auto-killing modifying tools on silent output, and hardens `tests/audit_source.sh` with comment stripping and compiled-object `nm` checks.
 
 ## Operations and file systems
 
@@ -52,6 +59,8 @@ The Makefile has no general `install` target. Follow the [OpenBSD installation g
 ## Verification and limits
 
 - **Automated image & regression tests**: verified on OpenBSD 8.0 amd64 for 512 B and 4096 B sectors, including SHA-256 and metadata verification, ported `fsck_netbsd`/`fsck_freebsd` checks, multi-CG and sparse images up to 2 TiB, error/interruption paths, and EN/PL GUI tests.
+- **OpenBSD FFS1/FFS2 live `vnd` E2E (`tests/ffs_shrink_vnd_e2e.sh`)**: portable `vnd`-only test script with safety self-test (`--check-only`); user-reported live `doas` run on OpenBSD 8.0 amd64 passed for both FFS1 and FFS2 (`SHRINK` + subsequent `GROW`).
+- **Sanitizer & audit verification**: verified with Clang UBSan (`-fsanitize=undefined -fsanitize-minimal-runtime -fno-sanitize-recover=all`), OpenBSD `MALLOC_OPTIONS=CFJGS`, `-Werror`, and 123 static + binary `nm` checks in `tests/audit_source.sh`.
 - **User-reported hardware tests on physical `sd1`**:
   - 2026-12-26 (`develop-0.6`): NetBSD FFSv2 SHRINK `39.3 → 29.8 GiB`, FreeBSD UFS2 SHRINK `54.1 → 39.8 GiB`, and FreeBSD UFS2 follow-up GROW to `44.5 GiB` — all completed positively according to OPENParted's built-in verification. No separate external `fsck` on the physical disk is claimed here.
   - Earlier (0.4 / 0.5.0): physical `sd1` CREATE, DELETE, FORMAT, MOVE (27–29 MB/s), FFS and ext4 SHRINK, ext4 GROW (102 → 150 GiB), second OpenBSD disklabel CREATE/FORMAT, and MOVE/GROW for FreeBSD UFS2 and NetBSD FFSv2 (user-reported application-level completion; no independent `fsck` claimed).

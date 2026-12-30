@@ -926,11 +926,11 @@ build_window(PmApp *app)
 	gtk_header_bar_set_title(GTK_HEADER_BAR(app->header),
 	    "Menedżer partycji OpenBSD");
 	gtk_header_bar_set_subtitle(GTK_HEADER_BAR(app->header),
-	    app->mode == PM_MODE_DEMO ? "Wersja 0.6.0-dev · tryb demonstracyjny" :
-	    app->mode == PM_MODE_IMAGE ? "Wersja 0.6.0-dev · obraz pliku · operacje" :
-	    app->mode == PM_MODE_DEVICE ? "Wersja 0.6.0-dev · urządzenie · doas" :
-	    app->mode == PM_MODE_READONLY ? "Wersja 0.6.0-dev · podgląd diagnostyczny" :
-	    "Wersja 0.6.0-dev · menedżer partycji · zapis przez doas");
+	    app->mode == PM_MODE_DEMO ? "Wersja 0.6.0 · tryb demonstracyjny" :
+	    app->mode == PM_MODE_IMAGE ? "Wersja 0.6.0 · obraz pliku · operacje" :
+	    app->mode == PM_MODE_DEVICE ? "Wersja 0.6.0 · urządzenie · doas" :
+	    app->mode == PM_MODE_READONLY ? "Wersja 0.6.0 · podgląd diagnostyczny" :
+	    "Wersja 0.6.0 · menedżer partycji · zapis przez doas");
 	gtk_header_bar_set_show_close_button(GTK_HEADER_BAR(app->header), TRUE);
 	gtk_window_set_titlebar(GTK_WINDOW(app->window), app->header);
 

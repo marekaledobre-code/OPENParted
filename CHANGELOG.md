@@ -1,8 +1,8 @@
 # Changelog
 
-## 0.6.0-dev — 2026-12-26 (pre-release / development)
+## 0.6.0 — 2026-12-30
 
-- **RESIZE LEFT (single-APPLY `MOVE + GROW`)**: added left-edge partition resize combining data relocation and filesystem growth in a single queued operation and `APPLY`, with unified `0.6.0-dev` versioning and EN/PL GUI messages.
+- **RESIZE LEFT (single-APPLY `MOVE + GROW`)**: added left-edge partition resize combining data relocation and filesystem growth in a single queued operation and `APPLY`, with unified `0.6.0` versioning and EN/PL GUI messages.
 - **NetBSD FFSv1 native SHRINK**: implemented in-place FFSv1 shrink via `resize_netbsd` with pre-check, data relocation, post-shrink verification, and stage reporting; fixed 4096 B sector handling, partial cylinder-group sizing, and legacy superblock sync in `resize_netbsd`.
 - **NetBSD FFSv2, FreeBSD UFS1, and FreeBSD UFS2 offline SHRINK**: added safe offline migration (`migrate_bsd_ufs`) preserving file contents (including sparse holes), hardlinks, symlinks, special files, permissions, UID/GID, flags, nanosecond timestamps, UFS2 birthtimes, extended attributes/ACLs (`di_extb`, NetBSD `FS_UFS2EA_MAGIC`, FreeBSD `/.attribute`), superblock metadata, and FreeBSD CRC32C check-hashes; fail-closed on dirty filesystems, snapshots, WAPBL/SU+J/gjournal, quotas, indexed directories, or unknown flags.
 - **Ported BSD `fsck` tools & persistent sources**: ported upstream NetBSD 10 `fsck_ffs` (`fsck_netbsd`) and FreeBSD 14.3 `fsck_ffs` (`fsck_freebsd`) with `-O <byte_offset>` support, persisted `resize_netbsd` and `growfs_freebsd` sources (with standalone CRC32C) under `experimental/image-formats/bsd-tools/`, and added `experimental/image-formats/build-bsd-tools.sh`.

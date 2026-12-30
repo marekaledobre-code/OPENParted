@@ -1,8 +1,8 @@
-# Model bezpieczeństwa OPENParted (0.6.0-dev)
+# Model bezpieczeństwa OPENParted (0.6.0)
 
 *Wersja angielska: [SECURITY.md](SECURITY.md)*
 
-Dokument opisuje granice zaufania, mechanizmy integralności, poprawki bezpieczeństwa pamięci, zasady odzyskiwania oraz znane ograniczenia OPENParted `0.6.0-dev` na OpenBSD 8.0 amd64. Nie zastępuje formalnego niezależnego audytu bezpieczeństwa.
+Dokument opisuje granice zaufania, mechanizmy integralności, poprawki bezpieczeństwa pamięci, zasady odzyskiwania oraz znane ograniczenia OPENParted `0.6.0` na OpenBSD 8.0 amd64. Nie zastępuje formalnego niezależnego audytu bezpieczeństwa.
 
 ## 1. Separacja uprawnień i piaskownice
 
