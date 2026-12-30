@@ -11,6 +11,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <sys/mount.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -150,6 +151,7 @@ check_real(void)
 	for (i = 0; i < list.count; i++) {
 		PmDisk *d = &list.disks[i];
 		char size[64];
+		size_t j, k;
 
 		pm_human_size(d->size, size, sizeof size);
 		printf("real: %s model=\"%s\" bus=\"%s\" size=%s (%s) "
@@ -159,6 +161,60 @@ check_real(void)
 		    pm_scheme_name(d->scheme), d->has_disklabel,
 		    pm_partition_total(d));
 		printf("real:   note=\"%s\"\n", d->note);
+		for (j = 0; j < d->part_count; j++) {
+			const PmPartition *p = &d->parts[j];
+
+			printf("real:   part %s (%s, fs=%s, mount=%s)\n",
+			    p->id, pm_kind_name(p->kind),
+			    p->fs[0] ? p->fs : "—",
+			    p->mount[0] ? p->mount : "—");
+			if (p->has_label || p->child_count > 0)
+				CHECK(p->mount[0] == '\0');
+			for (k = 0; k < p->child_count; k++) {
+				const PmPartition *c = &p->children[k];
+
+				printf("real:     child %s (%s, fs=%s, mount=%s)\n",
+				    c->id, pm_kind_name(c->kind),
+				    c->fs[0] ? c->fs : "—",
+				    c->mount[0] ? c->mount : "—");
+			}
+		}
+	}
+	/* Zgodność z getmntinfo(3) dla dysków z odczytaną tablicą partycji. */
+	{
+		struct statfs *mnt = NULL;
+		int mc = getmntinfo(&mnt, MNT_NOWAIT), mi;
+
+		for (mi = 0; mi < mc; mi++) {
+			char dname[PM_NAME_LEN], letter[4];
+			PmDisk *d;
+			size_t j, k;
+
+			if (strncmp(mnt[mi].f_mntfromname, "/dev/", 5) != 0)
+				continue;
+			if (pm_dev_to_disk(mnt[mi].f_mntfromname, dname,
+			    sizeof dname, letter, sizeof letter) != 0 ||
+			    letter[0] == '\0')
+				continue;
+			d = find_disk(&list, dname);
+			if (d == NULL || d->part_count == 0)
+				continue;
+			for (j = 0; j < d->part_count; j++) {
+				const PmPartition *p = &d->parts[j];
+
+				if (!p->has_label && p->child_count == 0 &&
+				    pm_partition_device_letter(p) == letter[0])
+					CHECK(strstr(p->mount,
+					    mnt[mi].f_mntonname) != NULL);
+				for (k = 0; k < p->child_count; k++) {
+					const PmPartition *c = &p->children[k];
+
+					if (pm_partition_device_letter(c) == letter[0])
+						CHECK(strstr(c->mount,
+						    mnt[mi].f_mntonname) != NULL);
+				}
+			}
+		}
 	}
 	pm_disklist_clear(&list);
 }

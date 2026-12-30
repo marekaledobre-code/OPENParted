@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <sys/disklabel.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -1352,6 +1353,425 @@ foreign_signature_test(void)
 	unlink(path);
 }
 
+
+static uint32_t
+test_crc32(const void *data, size_t len)
+{
+	const unsigned char *p = data;
+	uint32_t crc = 0xffffffffU;
+	size_t i;
+	int bit;
+
+	for (i = 0; i < len; i++) {
+		crc ^= p[i];
+		for (bit = 0; bit < 8; bit++)
+			crc = (crc >> 1) ^ (0xedb88320U & (0U - (crc & 1U)));
+	}
+	return crc ^ 0xffffffffU;
+}
+
+static void
+put64le(unsigned char *p, uint64_t v)
+{
+	put32le(p, (uint32_t)v);
+	put32le(p + 4, (uint32_t)(v >> 32));
+}
+
+static void
+security_regression_test(void)
+{
+	const char *bad_dl = "tests/out/sec_bad_dl.img";
+	const char *bad_gpt = "tests/out/sec_bad_gpt.img";
+	const char *bad_gpt4k = "tests/out/sec_bad_gpt4k.img";
+	const char *bad_mbr = "tests/out/sec_bad_mbr.img";
+	const char *init_img = "tests/out/sec_init_gpt.img";
+	const char *sym_img = "tests/out/sec_symlink.img";
+	const char *fifo_img = "tests/out/sec_fifo";
+	const char *ext_out = "tests/out/sec_ext_out.bin";
+	unsigned char buf[65536];
+	struct disklabel dl;
+	PmDiskList list;
+	PmDisk d;
+	PmPartition dummy;
+	char err[256] = "";
+	int fd, i;
+
+	/* 1. Corrupted disklabel d_npartitions=65535 (raw + inside MBR OpenBSD) */
+	memset(buf, 0, 8192);
+	memset(&dl, 0, sizeof dl);
+	dl.d_magic = DISKMAGIC;
+	dl.d_magic2 = DISKMAGIC;
+	dl.d_secsize = 512;
+	dl.d_npartitions = 65535;
+	memcpy(buf + 512, &dl, 512);
+	fd = open(bad_dl, O_RDWR | O_CREAT | O_TRUNC, 0644);
+	check(fd >= 0 && write(fd, buf, 8192) == 8192, "sec: utworzono raw dl 65535");
+	if (fd >= 0)
+		close(fd);
+	pm_disklist_init(&list);
+	check(pm_image_load(bad_dl, &list, err, sizeof err) == 0 &&
+	    list.count == 1 && !list.disks[0].write_allowed,
+	    "sec: raw disklabel d_npartitions=65535 nie crashuje i blokuje zapis");
+	pm_disklist_clear(&list);
+	/* Sprawdź także pm_image_verify_label_fd() z d_npartitions=65535 */
+	fd = open(bad_dl, O_RDONLY);
+	check(fd >= 0, "sec: otwarcie bad_dl dla pm_image_verify_label_fd");
+	if (fd >= 0) {
+		PmPartition outer;
+
+		memset(&outer, 0, sizeof outer);
+		strlcpy(outer.id, "GPT 1", sizeof outer.id);
+		outer.start = 0;
+		outer.size = 8192;
+		outer.sector_size = 512;
+		outer.start_known = 1;
+		outer.size_known = 1;
+		check(pm_image_verify_label_fd(fd, &outer, NULL, 0, err,
+		    sizeof err) != 0,
+		    "sec: pm_image_verify_label_fd odrzuca d_npartitions=65535 bez crasha");
+		close(fd);
+	}
+
+	/* Corrupted disklabel inside MBR OpenBSD container + invalid d_secsize */
+	memset(buf, 0, 8192);
+	buf[510] = 0x55;
+	buf[511] = 0xaa;
+	buf[446 + 4] = 0xa6;
+	put32le(buf + 446 + 8, 2);
+	put32le(buf + 446 + 12, 12);
+	dl.d_npartitions = 17;
+	memcpy(buf + 3 * 512, &dl, 512);
+	fd = open(bad_dl, O_RDWR | O_CREAT | O_TRUNC, 0644);
+	check(fd >= 0 && write(fd, buf, 8192) == 8192, "sec: utworzono MBR dl 17");
+	if (fd >= 0)
+		close(fd);
+	pm_disklist_init(&list);
+	check(pm_image_load(bad_dl, &list, err, sizeof err) == 0 &&
+	    list.count == 1 && !list.disks[0].write_allowed,
+	    "sec: MBR OpenBSD dl d_npartitions=17 odrzucony bez crasha");
+	pm_disklist_clear(&list);
+
+	memset(buf, 0, 8192);
+	memset(&dl, 0, sizeof dl);
+	dl.d_magic = DISKMAGIC;
+	dl.d_magic2 = DISKMAGIC;
+	dl.d_secsize = 0xffffffffU;
+	dl.d_npartitions = 16;
+	dl.d_partitions[0].p_offset = 0xffffffffU;
+	dl.d_partitions[0].p_offseth = 0xffffU;
+	dl.d_partitions[0].p_size = 0xffffffffU;
+	dl.d_partitions[0].p_sizeh = 0xffffU;
+	dl.d_partitions[0].p_fstype = FS_BSDFFS;
+	memcpy(buf + 512, &dl, 512);
+	fd = open(bad_dl, O_RDWR | O_CREAT | O_TRUNC, 0644);
+	check(fd >= 0 && write(fd, buf, 8192) == 8192, "sec: utworzono dl overflow");
+	if (fd >= 0)
+		close(fd);
+	pm_disklist_init(&list);
+	check(pm_image_load(bad_dl, &list, err, sizeof err) == 0 &&
+	    list.count == 1 && list.disks[0].sector_size == 512 &&
+	    !list.disks[0].write_allowed,
+	    "sec: disklabel z d_secsize=UINT32_MAX i przepełnieniem LBA bezpieczny");
+	pm_disklist_clear(&list);
+
+	/* 2. Corrupted GPT: valid-CRC bentries_lba underflow & UINT64_MAX LBA */
+	memset(buf, 0, sizeof buf);
+	memcpy(buf + 512, "EFI PART", 8);
+	put32le(buf + 512 + 8, 0x00010000U);
+	put32le(buf + 512 + 12, 92);
+	put64le(buf + 512 + 24, 1);
+	put64le(buf + 512 + 32, 20); /* alternate_lba < 32 sectors */
+	put64le(buf + 512 + 40, 2);
+	put64le(buf + 512 + 48, 19);
+	put64le(buf + 512 + 72, 2);
+	put32le(buf + 512 + 80, 128);
+	put32le(buf + 512 + 84, 128);
+	buf[1024] = 0x01;
+	put64le(buf + 1024 + 32, 0);
+	put64le(buf + 1024 + 40, UINT64_MAX);
+	put32le(buf + 512 + 88, test_crc32(buf + 1024, 128 * 128));
+	put32le(buf + 512 + 16, test_crc32(buf + 512, 92));
+	fd = open(bad_gpt, O_RDWR | O_CREAT | O_TRUNC, 0644);
+	check(fd >= 0 && write(fd, buf, sizeof buf) == (ssize_t)sizeof buf,
+	    "sec: utworzono GPT z underflow bentries_lba");
+	if (fd >= 0)
+		close(fd);
+	pm_disklist_init(&list);
+	check(pm_image_load(bad_gpt, &list, err, sizeof err) == 0 &&
+	    list.count == 1 && !list.disks[0].gpt_valid &&
+	    !list.disks[0].write_allowed &&
+	    list.disks[0].part_count == 1 && !list.disks[0].parts[0].size_known,
+	    "sec: GPT underflow bentries_lba i UINT64_MAX odrzucone bez wraparound");
+	pm_disklist_clear(&list);
+
+	/* 3. list->count cleanup on load_gpt + load_mbr failure (corrupt 4K GPT) */
+	memset(buf, 0, 16384);
+	memcpy(buf + 4096, "EFI PART", 8);
+	put32le(buf + 4096 + 8, 0x00010000U);
+	put32le(buf + 4096 + 12, 92);
+	put32le(buf + 4096 + 80, 0); /* invalid entry_count -> load_gpt -1, load_mbr -1 (ss=4096) */
+	put32le(buf + 4096 + 84, 128);
+	fd = open(bad_gpt4k, O_RDWR | O_CREAT | O_TRUNC, 0644);
+	check(fd >= 0 && write(fd, buf, 16384) == 16384,
+	    "sec: utworzono uszkodzony GPT 4K");
+	if (fd >= 0)
+		close(fd);
+	pm_disklist_init(&list);
+	check(pm_image_load(bad_gpt4k, &list, err, sizeof err) != 0 &&
+	    list.count == 0,
+	    "sec: błąd load_gpt/load_mbr nie zostawia wpisu w pustym list->count");
+	check(pm_image_load(bad_gpt, &list, err, sizeof err) == 0 &&
+	    list.count == 1,
+	    "sec: załadowano poprawny wpis przed testem list->count");
+	check(pm_image_load(bad_gpt4k, &list, err, sizeof err) != 0 &&
+	    list.count == 1,
+	    "sec: błąd load_gpt/load_mbr zachowuje niezmienione list->count=1");
+	pm_disklist_clear(&list);
+
+	/* 4. Corrupted MBR Extended overflow + EBR loop */
+	memset(buf, 0, 16384);
+	buf[510] = 0x55;
+	buf[511] = 0xaa;
+	buf[446 + 4] = 0x05;
+	put32le(buf + 446 + 8, 0xffffffffU);
+	put32le(buf + 446 + 12, 0xffffffffU);
+	fd = open(bad_mbr, O_RDWR | O_CREAT | O_TRUNC, 0644);
+	check(fd >= 0 && write(fd, buf, 16384) == 16384, "sec: utworzono MBR overflow");
+	if (fd >= 0)
+		close(fd);
+	pm_disklist_init(&list);
+	check(pm_image_load(bad_mbr, &list, err, sizeof err) == 0 &&
+	    list.count == 1 && !list.disks[0].write_allowed,
+	    "sec: MBR Extended UINT32_MAX overflow zablokowany");
+	pm_disklist_clear(&list);
+
+	/* 5. pm_image_init() over-read regression (min GPT size + clean zeroing) */
+	check(make_image(init_img, 68ULL * 512) == 0,
+	    "sec: utworzono minimalny obraz 68 sektorów dla GPT");
+	memset(&d, 0, sizeof d);
+	check(pm_image_init(init_img, PM_SCHEME_GPT, &d, err, sizeof err) == 0 &&
+	    d.scheme == PM_SCHEME_GPT && d.gpt_valid,
+	    "sec: pm_image_init GPT na minimalnym rozmiarze (brak over-read ze stosu)");
+	fd = open(init_img, O_RDONLY);
+	check(fd >= 0, "sec: otwarcie zainicjalizowanego GPT");
+	if (fd >= 0) {
+		unsigned char ent[32 * 512];
+		int nz = 0;
+
+		check(pread(fd, ent, sizeof ent, 2 * 512) == (ssize_t)sizeof ent,
+		    "sec: odczyt tablicy wpisów po pm_image_init");
+		for (i = 0; i < (int)sizeof ent; i++)
+			if (ent[i] != 0)
+				nz = 1;
+		check(nz == 0, "sec: puste sektory głównych wpisów GPT wyzerowane czysto");
+		nz = 0;
+		check(pread(fd, ent, sizeof ent, (68 - 33) * 512) == (ssize_t)sizeof ent,
+		    "sec: odczyt zapasowej tablicy wpisów po pm_image_init");
+		for (i = 0; i < (int)sizeof ent; i++)
+			if (ent[i] != 0)
+				nz = 1;
+		check(nz == 0, "sec: puste sektory zapasowych wpisów GPT wyzerowane czysto");
+		close(fd);
+	}
+
+	/* 6. write_gpt() old_entries leak regression (O_RDONLY fd error path) */
+	fd = open(init_img, O_RDONLY);
+	check(fd >= 0, "sec: otwarcie O_RDONLY dla testu ścieżki błędu write_gpt");
+	if (fd >= 0) {
+		int all_fail = 1;
+
+		for (i = 0; i < 32; i++) {
+			if (pm_image_write_fd(fd, &d, 68ULL * 512, err,
+			    sizeof err) == 0)
+				all_fail = 0;
+		}
+		check(all_fail == 1,
+		    "sec: write_gpt ścieżka błędu O_RDONLY czysta (bez wycieku old_entries)");
+		close(fd);
+	}
+
+	/* 7. TOCTOU / non-regular target checks (symlink, FIFO, /dev/null, dir) */
+	unlink(sym_img);
+	unlink(fifo_img);
+	check(symlink("sec_init_gpt.img", sym_img) == 0, "sec: utworzono symlink");
+	check(mkfifo(fifo_img, 0600) == 0, "sec: utworzono FIFO");
+	memset(&dummy, 0, sizeof dummy);
+	dummy.start = 0;
+	dummy.size = 512;
+	dummy.start_known = 1;
+	dummy.size_known = 1;
+
+	check(pm_image_write(sym_img, &d, err, sizeof err) != 0,
+	    "sec: pm_image_write odrzuca symlink (O_NOFOLLOW)");
+	check(pm_image_write(fifo_img, &d, err, sizeof err) != 0,
+	    "sec: pm_image_write odrzuca FIFO bez blokowania");
+	check(pm_image_write("/dev/null", &d, err, sizeof err) != 0,
+	    "sec: pm_image_write odrzuca /dev/null");
+	check(pm_image_write("tests/out", &d, err, sizeof err) != 0,
+	    "sec: pm_image_write odrzuca katalog");
+
+	check(pm_image_init(sym_img, PM_SCHEME_MBR, &d, err, sizeof err) != 0,
+	    "sec: pm_image_init odrzuca symlink");
+	check(pm_image_init(fifo_img, PM_SCHEME_MBR, &d, err, sizeof err) != 0,
+	    "sec: pm_image_init odrzuca FIFO bez blokowania");
+	check(pm_image_init("/dev/null", PM_SCHEME_MBR, &d, err, sizeof err) != 0,
+	    "sec: pm_image_init odrzuca /dev/null");
+
+	check(pm_image_extract_partition(sym_img, &dummy, ext_out,
+	    err, sizeof err) != 0,
+	    "sec: pm_image_extract_partition odrzuca symlink");
+	check(pm_image_extract_partition(fifo_img, &dummy, ext_out,
+	    err, sizeof err) != 0,
+	    "sec: pm_image_extract_partition odrzuca FIFO bez blokowania");
+	check(pm_image_extract_partition("/dev/null", &dummy, ext_out,
+	    err, sizeof err) != 0,
+	    "sec: pm_image_extract_partition odrzuca /dev/null");
+
+	pm_disk_free(&d);
+	unlink(bad_dl);
+	unlink(bad_gpt);
+	unlink(bad_gpt4k);
+	unlink(bad_mbr);
+	unlink(init_img);
+	unlink(sym_img);
+	unlink(fifo_img);
+	unlink(ext_out);
+}
+
+
+static void
+ntfs_gap_regression_test(void)
+{
+	const char *p2t = "tests/out/sec_ntfs_2t.img";
+	const char *pdirty = "tests/out/sec_ntfs_dirty.img";
+	uint32_t secs[2] = { 512, 4096 };
+	PmDisk d;
+	PmPartition *p, part;
+	struct stat st;
+	unsigned char blk[4096], chk[4096];
+	char err[256] = "", det[32] = "";
+	size_t si, i;
+	int fd;
+
+	if (!pm_fs_available("NTFS", 1))
+		return;
+
+	/* 1. Dirty-partition overwrite test (512 B & 4096 B): head, tail, 64 MiB mirror */
+	for (si = 0; si < 2; si++) {
+		uint32_t ss = secs[si];
+		uint64_t pstart = 1ULL << 20;
+		uint64_t psize = 256ULL << 20;
+		int stale = 0;
+
+		check(make_image(pdirty, pstart + psize + (1ULL << 20)) == 0,
+		    "ntfs_gap: utworzono obraz dirty 256 MiB");
+		fd = open(pdirty, O_RDWR);
+		check(fd >= 0, "ntfs_gap: otwarcie obrazu dirty");
+		if (fd >= 0) {
+			unsigned char extm[2] = { 0x53, 0xef };
+
+			memset(blk, 0xa5, sizeof blk);
+			(void)pwrite(fd, blk, sizeof blk,
+			    (off_t)(pstart + 1024));
+			(void)pwrite(fd, extm, sizeof extm,
+			    (off_t)(pstart + 1024 + 56));
+			(void)pwrite(fd, "_BHRfS_M", 8,
+			    (off_t)(pstart + 0x10040));
+			(void)pwrite(fd, blk, sizeof blk,
+			    (off_t)(pstart + (64ULL << 20)));
+			(void)pwrite(fd, "_BHRfS_M", 8,
+			    (off_t)(pstart + (64ULL << 20) + 0x40));
+			(void)pwrite(fd, blk, sizeof blk,
+			    (off_t)(pstart + psize - 8192));
+			close(fd);
+		}
+		memset(&part, 0, sizeof part);
+		strlcpy(part.id, "GPT 1", sizeof part.id);
+		strlcpy(part.type, "NTFS", sizeof part.type);
+		part.sector_size = ss;
+		part.start = pstart;
+		part.size = psize;
+		part.start_known = 1;
+		part.size_known = 1;
+		check(pm_image_format_partition(pdirty, &part, "NTFS", err,
+		    sizeof err) == 0,
+		    "ntfs_gap: formatowanie NTFS na dirty 256 MiB");
+		check(pm_image_verify_format(pdirty, &part, "NTFS", det,
+		    sizeof det) == 0 && strcmp(det, "NTFS") == 0,
+		    "ntfs_gap: weryfikacja NTFS po nadpisaniu");
+		fd = open(pdirty, O_RDONLY);
+		if (fd >= 0) {
+			if (pread(fd, chk, sizeof chk,
+			    (off_t)(pstart + (64ULL << 20))) !=
+			    (ssize_t)sizeof chk)
+				stale = 1;
+			for (i = 0; i < sizeof chk; i++)
+				if (chk[i] != 0)
+					stale = 1;
+			if (pread(fd, chk, 8, (off_t)(pstart + 0x10040)) != 8 ||
+			    memcmp(chk, "_BHRfS_M", 8) == 0)
+				stale = 1;
+			if (pread(fd, chk, sizeof chk,
+			    (off_t)(pstart + psize - 8192)) !=
+			    (ssize_t)sizeof chk)
+				stale = 1;
+			for (i = 0; i < sizeof chk; i++)
+				if (chk[i] == 0xa5)
+					stale = 1;
+			close(fd);
+		} else {
+			stale = 1;
+		}
+		check(stale == 0,
+		    "ntfs_gap: usunięte stare sygnatury (head/tail/64 MiB Btrfs)");
+		unlink(pdirty);
+	}
+
+	/* 2. 100 GiB NTFS @ 1.8 TiB inside 2 TiB sparse GPT image */
+	check(make_image(p2t, 2ULL << 40) == 0,
+	    "ntfs_gap: utworzono obraz 2 TiB sparse");
+	memset(&d, 0, sizeof d);
+	d.scheme = PM_SCHEME_GPT;
+	d.sector_size = 512;
+	d.total_sectors = (2ULL << 40) / 512;
+	d.size = 2ULL << 40;
+	d.size_known = 1;
+	d.first_usable_lba = 34;
+	d.last_usable_lba = d.total_sectors - 34;
+	d.gpt_entry_count = 128;
+	d.gpt_entry_size = 128;
+	strlcpy(d.gpt_disk_guid, "99999999-8888-4777-8666-555555555555",
+	    sizeof d.gpt_disk_guid);
+	p = pm_disk_add_part(&d, PM_KIND_GPT);
+	check(p != NULL, "ntfs_gap: dodano partycję 100 GiB NTFS");
+	if (p != NULL) {
+		strlcpy(p->id, "GPT 1", sizeof p->id);
+		strlcpy(p->type, "NTFS", sizeof p->type);
+		strlcpy(p->fs, "NTFS", sizeof p->fs);
+		strlcpy(p->unique_guid,
+		    "22222222-2222-4222-8222-222222222222",
+		    sizeof p->unique_guid);
+		p->index = 1;
+		p->sector_size = 512;
+		p->start = 1800ULL << 30;
+		p->size = 100ULL << 30;
+		p->start_known = 1;
+		p->size_known = 1;
+		check(pm_image_write(p2t, &d, err, sizeof err) == 0,
+		    "ntfs_gap: zapis GPT 2 TiB");
+		check(pm_image_format_partition(p2t, &d.parts[0], "NTFS", err,
+		    sizeof err) == 0,
+		    "ntfs_gap: formatowanie 100 GiB NTFS @ 1.8 TiB");
+		check(pm_image_verify_format(p2t, &d.parts[0], "NTFS", det,
+		    sizeof det) == 0 && strcmp(det, "NTFS") == 0,
+		    "ntfs_gap: weryfikacja 100 GiB NTFS @ 1.8 TiB");
+		check(stat(p2t, &st) == 0 && (st.st_blocks / 2048) < 128,
+		    "ntfs_gap: zachowanie sparse 2 TiB (< 128 MiB na dysku)");
+	}
+	pm_disk_free(&d);
+	unlink(p2t);
+}
+
 int
 main(void)
 {
@@ -1369,6 +1789,8 @@ main(void)
 	format_variants_test();
 	foreign_partition_test();
 	foreign_signature_test();
+	security_regression_test();
+	ntfs_gap_regression_test();
 	printf("%d/%d sprawdzeń OK\n", checks - failures, checks);
 	if (failures != 0) {
 		printf("TEST_IMAGE FAIL\n");

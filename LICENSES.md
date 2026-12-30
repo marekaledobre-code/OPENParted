@@ -17,6 +17,11 @@ OPENParted is an independent open-source project for OpenBSD. It is not an offic
 | xfsprogs 6.13.0 (`mkfs.xfs`) | GPL-2.0-or-later for formatter, with per-file LGPL and other licenses under upstream `LICENSES/` | Separate executable; inspect linked libfrog and notices |
 | FreeBSD 14.3 `newfs` port | FreeBSD source, BSD licenses and per-file notices; includes a CRC32C object from xfsprogs | Preserve FreeBSD and xfsprogs notices |
 | NetBSD 10 `newfs` port | NetBSD source, BSD licenses and per-file notices | Preserve NetBSD notices |
+| NetBSD 10 `resize_ffs` (`resize_netbsd`) port | Public-domain author notice + NetBSD source headers under `experimental/image-formats/bsd-tools/resize/` | Separate executable; preserve upstream notices |
+| NetBSD 10 `fsck_ffs` (`fsck_netbsd`) port | NetBSD 10 `sbin/fsck_ffs`, BSD-3-Clause notices under `experimental/image-formats/bsd-tools/fsck_netbsd/` | Separate executable; preserve UC/NetBSD notices |
+| FreeBSD 14.3 `growfs` (`growfs_freebsd`) port | FreeBSD 14.3 `sbin/growfs`, BSD-4-Clause / BSD-3-Clause notices under `experimental/image-formats/bsd-tools/resize/` | Separate executable; preserve UC/FreeBSD notices |
+| FreeBSD 14.3 `fsck_ffs` (`fsck_freebsd`) port | FreeBSD 14.3 `sbin/fsck_ffs`, BSD-3-Clause notices under `experimental/image-formats/bsd-tools/fsck_freebsd/` | Separate executable; preserve UC/FreeBSD notices |
+| `migrate_bsd_ufs` | Original OPENParted code (ISC), built against FreeBSD 14.3 UFS headers (BSD-3-Clause) | Separate executable; preserve ISC and FreeBSD notices |
 | inih r59 (XFS build dependency) | BSD 3-Clause, upstream `LICENSE.txt` | Build dependency |
 | userspace-rcu 0.15.2 (XFS build dependency) | LGPL-2.1-or-later library; per-file SPDX tags and `LICENSE.md` | Preserve notices if linked into binary |
 | e2fsprogs / ntfs-3g tools, where installed | Separate third-party packages; check their exact installed package license files | Optional external dependencies, not bundled |

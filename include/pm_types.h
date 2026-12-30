@@ -52,6 +52,11 @@ int pm_fs_available(const char *id, int image_backend);
 const char *pm_fs_tool_path(const char *id, int image_backend);
 const char *pm_grow_tool_path(const char *id, int image_backend);
 int pm_fs_can_grow(const char *id, int image_backend);
+const char *pm_shrink_tool_path(const char *id, int image_backend);
+const char *pm_fsck_tool_path(const char *id, int image_backend);
+const char *pm_migrate_tool_path(int image_backend);
+int pm_fs_can_shrink_native(const char *id, int image_backend);
+int pm_fs_can_shrink_offline(const char *id, int image_backend);
 const char *pm_fs_label(const char *id);
 int pm_fs_matches(const char *detected, const char *requested);
 /* Jednolita klasyfikacja ext2/ext3/ext4 z flag superbloku. Uzywana

@@ -21,7 +21,7 @@ static void
 usage(FILE *out)
 {
 	fprintf(out,
-	    "pm-device-backend 0.5.0\n"
+	    "pm-device-backend 0.6.0-dev\n"
 	    "Użycie:\n"
 	    "  pm-device-backend --apply <plan>\n"
 	    "  pm-device-backend --check <plan>\n"
@@ -42,7 +42,7 @@ main(int argc, char **argv)
 	char err[512] = "";
 
 	if (argc == 2 && strcmp(argv[1], "--version") == 0) {
-		printf("pm-device-backend 0.5.0\n");
+		printf("pm-device-backend 0.6.0-dev\n");
 		return 0;
 	}
 	if (argc == 2 && (strcmp(argv[1], "--help") == 0 ||
@@ -99,14 +99,22 @@ main(int argc, char **argv)
 
 				if (bd[0] == '/' &&
 				    pm_backup_dir_validate(bd, NULL, NULL, NULL,
-				    perr, sizeof perr) == 0)
-					unveil(bd, "rwc");
+				    perr, sizeof perr) == 0) {
+					char rbd[PATH_MAX];
+
+					if (realpath(bd, rbd) != NULL) {
+						if (strcmp(rbd, bd) != 0)
+							unveil(bd, "r");
+						unveil(rbd, "rwc");
+					} else {
+						unveil(bd, "rwc");
+					}
+				}
 			}
 		}
 	}
 	unveil(dir, "rwc");
 	unveil("/tmp", "rwc");
-	unveil("/var/tmp", "rwc");
 	unveil("/dev", "rw");
 	unveil("/etc", "r");
 	unveil("/usr/lib", "r");
@@ -118,7 +126,7 @@ main(int argc, char **argv)
 	unveil("/usr/local/lib", "r");
 	unveil("/usr/local/share", "r");
 	unveil(NULL, NULL);
-	if (pledge("stdio rpath wpath cpath proc exec disklabel", NULL) == -1) {
+	if (pledge("stdio rpath wpath cpath proc exec disklabel fattr", NULL) == -1) {
 		fprintf(stderr, "pledge: %s\n", strerror(errno));
 		return 1;
 	}

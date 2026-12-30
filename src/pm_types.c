@@ -442,6 +442,19 @@ pm_fs_tool_path(const char *id, int image_backend)
 	return NULL;
 }
 
+static const char *
+trusted_openparted_tool(const char *img, const char *dev, int image_backend)
+{
+	if (!image_backend) {
+		struct stat st;
+		return lstat("/usr/local/sbin/openparted", &st) == 0 &&
+		    S_ISDIR(st.st_mode) && st.st_uid == 0 && !(st.st_mode & 022) &&
+		    lstat(dev, &st) == 0 && S_ISREG(st.st_mode) &&
+		    st.st_uid == 0 && !(st.st_mode & 022) && tool_ok(dev) ? dev : NULL;
+	}
+	return geteuid() != 0 && !issetugid() && tool_ok(img) ? img : NULL;
+}
+
 const char *
 pm_grow_tool_path(const char *id, int image_backend)
 {
@@ -461,14 +474,7 @@ pm_grow_tool_path(const char *id, int image_backend)
 	} else {
 		return NULL;
 	}
-	if (!image_backend) {
-		struct stat st;
-		return lstat("/usr/local/sbin/openparted", &st) == 0 &&
-		    S_ISDIR(st.st_mode) && st.st_uid == 0 && !(st.st_mode & 022) &&
-		    lstat(dev, &st) == 0 && S_ISREG(st.st_mode) &&
-		    st.st_uid == 0 && !(st.st_mode & 022) && tool_ok(dev) ? dev : NULL;
-	}
-	return geteuid() != 0 && !issetugid() && tool_ok(img) ? img : NULL;
+	return trusted_openparted_tool(img, dev, image_backend);
 }
 
 int
@@ -480,6 +486,56 @@ pm_fs_can_grow(const char *id, int image_backend)
 	    strcasecmp(id, "FAT12") == 0)
 		return 1;
 	return pm_grow_tool_path(id, image_backend) != NULL;
+}
+
+const char *
+pm_shrink_tool_path(const char *id, int image_backend)
+{
+	/* Only NetBSD FFSv1 supports native in-place shrink via resize_netbsd. */
+	if (id == NULL || strcasecmp(id, "ffsv1") != 0)
+		return NULL;
+	return pm_grow_tool_path(id, image_backend);
+}
+
+const char *
+pm_fsck_tool_path(const char *id, int image_backend)
+{
+	if (id == NULL)
+		return NULL;
+	if (strcasecmp(id, "ffsv1") == 0 || strcasecmp(id, "ffsv2") == 0)
+		return trusted_openparted_tool(PM_FORMAT_DIR "/fsck_netbsd",
+		    "/usr/local/sbin/openparted/fsck_netbsd", image_backend);
+	if (strcasecmp(id, "ufs1") == 0 || strcasecmp(id, "ufs2") == 0)
+		return trusted_openparted_tool(PM_FORMAT_DIR "/fsck_freebsd",
+		    "/usr/local/sbin/openparted/fsck_freebsd", image_backend);
+	return NULL;
+}
+
+const char *
+pm_migrate_tool_path(int image_backend)
+{
+	return trusted_openparted_tool(PM_FORMAT_DIR "/migrate_bsd_ufs",
+	    "/usr/local/sbin/openparted/migrate_bsd_ufs", image_backend);
+}
+
+int
+pm_fs_can_shrink_native(const char *id, int image_backend)
+{
+	return pm_shrink_tool_path(id, image_backend) != NULL;
+}
+
+int
+pm_fs_can_shrink_offline(const char *id, int image_backend)
+{
+	if (id == NULL)
+		return 0;
+	if (strcasecmp(id, "ffsv2") != 0 &&
+	    strcasecmp(id, "ufs1") != 0 &&
+	    strcasecmp(id, "ufs2") != 0)
+		return 0;
+	return pm_fs_tool_path(id, image_backend) != NULL &&
+	    pm_fsck_tool_path(id, image_backend) != NULL &&
+	    pm_migrate_tool_path(image_backend) != NULL;
 }
 
 int

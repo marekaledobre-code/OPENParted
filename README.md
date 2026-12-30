@@ -1,4 +1,4 @@
-# OPENParted 0.5.0
+# OPENParted 0.6.0-dev
 
 > [!NOTE]
 > **Latest development work:** The [`optimize-0.6`](https://github.com/marekaledobre-code/OPENParted/tree/optimize-0.6) branch contains the latest development work and fixes, but it is an experimental version intended for testing.
@@ -7,29 +7,35 @@ OPENParted is an independent open-source project for OpenBSD. It is not an offic
 
 OPENParted is a native C11 GTK3/Cairo partition manager for OpenBSD. It displays MBR, GPT and OpenBSD disklabel layouts, plans changes in a queue, previews the resulting layout, and applies a validated plan to a disk image or a device through a privileged backend. The GUI runs as a regular user.
 
-## What's new in 0.5.0
+## What's new in 0.6.0-dev (development)
 
-- English is the default interface language. A persistent EN/PL switch translates menus, dialogs, validation and backend messages, the operation queue, and progress text. Demo and read-only sessions allow live switching without saving the preference.
-- Three detection and APPLY performance improvements: successful filesystem probe reads are reused; independent disks are detected with bounded concurrency while results remain ordered; intermediate APPLY geometry checks skip redundant filesystem probes. Final filesystem verification remains complete.
-- Fixes include corrected LASTLABEL/PQI regression cases, accurate GROW tool previews for foreign BSD filesystems, and remaining English translations identified in live GUI checks.
+- **RESIZE LEFT (single-APPLY `MOVE + GROW`)**: shift a partition start left into adjacent free space and grow the filesystem in one queued operation and one `APPLY`, with EN/PL GUI previews and stage reporting.
+- **NetBSD FFSv1 native SHRINK**: in-place shrinking via ported `resize_netbsd` with pre-check, relocation, post-shrink integrity/size verification, and partition boundary shrink. Fixed 4096 B sector size handling, partial cylinder-group geometry, and legacy superblock field sync in `resize_netbsd`.
+- **NetBSD FFSv2, FreeBSD UFS1, and FreeBSD UFS2 offline SHRINK**: single `RESIZE` + `APPLY` safe offline migration (`fsck` source → workspace space check → O(1) sparse target `newfs` → data & metadata migration via `migrate_bsd_ufs` → independent ported `fsck` + full SHA-256/metadata/hardlink/symlink/flags/timestamps/birthtime/extattr/ACL verification → verified write skipping empty CG tails → post-write `fsck` → partition shrink). Fail-closed on dirty filesystems, snapshots, WAPBL/SU+J/gjournal journals, quotas, indexed directories, or unsupported flags.
+- **Ported BSD `fsck` tools and migration engine**: upstream NetBSD 10 `fsck_ffs` (`fsck_netbsd`) and FreeBSD 14.3 `fsck_ffs` (`fsck_freebsd`) ported with `-O <byte_offset>` support, plus `migrate_bsd_ufs` and reproducible build script `experimental/image-formats/build-bsd-tools.sh` (all sources and upstream license notices tracked in Git).
+- **FreeBSD formatter and 4096 B sector fixes**: corrected FreeBSD UFS1/UFS2 `maxblkspercg` default (preventing excessive CG counts and `ENOSPC` on large partitions), added O(1) sparse formatting mode to `newfs_netbsd`/`newfs_freebsd`, improved `run_tool` tail error reporting, and verified 512 B and 4096 B sector layouts.
+- **Large sparse image tests up to 2 TiB**: verified O(1) sparse multi-CG shrinking up to 2 TiB → 1 TiB for NetBSD FFSv2 and FreeBSD UFS2, and 1 TiB → 512 GiB for FreeBSD UFS1, plus 100 GiB FreeBSD UFS1/UFS2 formatting and GROW.
+- **Physical-device improvements**: accurate EN/PL diagnostics when `/usr/local/sbin/openparted` tools are missing or a filesystem signature is unconfirmed, aligned `ffs_size <= size` confirmation in `pm-priv-helper` client, 4096 B sector-aligned bounce reads in `migrate_bsd_ufs` for OpenBSD raw character devices (`/dev/rsd*`), and a workspace directory selector for offline BSD SHRINK in device mode.
 
 ## Operations and file systems
 
-The interface provides partition creation, deletion, formatting, table initialization, and resize where the selected file system and target support it. It also provides a read-only inspection mode, a demo mode, and image mode. Operations on a physical device require `doas` authorization. Device plans are not atomic across table and file-system steps; partial completion is reported.
+The interface provides partition creation, deletion, formatting, table initialization, and resize (GROW, SHRINK, and RESIZE LEFT) where the selected file system and target support it. It also provides a read-only inspection mode, a demo mode, and image mode. Operations on a physical device require `doas` authorization. Device plans are not atomic across table and file-system steps; partial completion is reported, and offline BSD SHRINK preserves the verified target image path for recovery if the final device write fails.
 
-Core formatting paths cover OpenBSD FFS and FAT on images and devices. The source also has paths for ext2/3/4, NTFS, exFAT, UDF, HFS, XFS, F2FS, NILFS2, Btrfs, and other BSD file systems through external tools. Availability depends on the corresponding formatter and target type. The optional port source bundle is in [experimental](experimental/README.md); built binaries are not included. Do not infer physical-device support for those formats from their appearance in the UI.
+Core formatting paths cover OpenBSD FFS and FAT on images and devices. The source also includes paths for ext2/3/4, NTFS, exFAT, UDF, HFS, XFS, F2FS, NILFS2, Btrfs, NetBSD FFSv1/FFSv2, and FreeBSD UFS1/UFS2 through external tools. Availability depends on the corresponding tool and target type. Optional port sources, patches, and build scripts are under `experimental/image-formats/`; built binaries are not included in Git.
 
-Resize support depends on file-system detection, tool availability and target type. See [RESIZE](docs/RESIZE.md) for the detailed matrix. The user reports successful physical MOVE and GROW tests for FreeBSD UFS2 and NetBSD FFSv2. These reports describe application-level completion and its built-in post-operation checks; they do not establish that an independent `fsck` was run or passed.
+Resize support depends on file-system detection, trusted tool availability, and target type. See [RESIZE](docs/RESIZE.md) for details.
 
 ## Requirements
 
-Tested build environment: OpenBSD 8.0 amd64, clang, OpenBSD make, pkg-config, GTK 3 and Cairo. The system tools used by the relevant operations include `makefs`, `newfs`, `newfs_msdos`, `growfs`, `disklabel`, `fdisk` and `doas`. A working X display is required for the GUI. Optional format and resize paths need their corresponding external tools.
+Tested build environment: OpenBSD 8.0 amd64, clang, OpenBSD make, pkg-config, GTK 3 and Cairo. The system tools used by the relevant operations include `makefs`, `newfs`, `newfs_msdos`, `growfs`, `disklabel`, `fdisk` and `doas`. A working X display is required for the GUI. Optional format, `fsck`, grow, and shrink paths require their corresponding external tools.
 
 ## Build and run
 
 ```sh
 cd /path/to/openbsd-partition-manager-deepcode
 make
+sh experimental/image-formats/build-ports.sh
+sh experimental/image-formats/build-bsd-tools.sh
 ./bin/openbsd-partition-manager --demo
 ./bin/openbsd-partition-manager --read-only
 ./bin/openbsd-partition-manager --image /path/to/disposable.img
@@ -37,17 +43,20 @@ make
 ./bin/openbsd-partition-manager
 ```
 
-The last command discovers disks. Check the selected disk and mounted partitions before applying a plan. `make test` runs the automated suite, including GUI tests that require Xvfb or an X display.
+The last command discovers disks. Check the selected disk and mounted partitions before applying a plan. `make test` runs the automated suite, including GUI tests that require Xvfb or an X display (`make bsd-shrink-test` exercises FFSv1, FFSv2, UFS1, and UFS2 SHRINK/GROW).
 
 ## Installation
 
-The Makefile has no general `install` target. Follow the [OpenBSD installation guide](docs/INSTALL.md) for executable placement, optional formatters and a narrow `doas` rule. The historical `install-resize-helper.sh` pins one binary hash and is not a general installer.
+The Makefile has no general `install` target. Follow the [OpenBSD installation guide](docs/INSTALL.md) for executable placement, optional formatters/BSD shrink tools in `/usr/local/sbin/openparted/` (`root:wheel`, `0755`), `pm-priv-helper` (`root:operator`, `2755`), and a narrow `doas` rule. The historical `install-resize-helper.sh` pins one binary hash and is not a general installer.
 
 ## Verification and limits
 
-The 2026-11-15 PQI rehearsal read physical `sd1` and used a copied image. On 2026-12-23 the user reported physical `sd1` CREATE, DELETE, FORMAT, MOVE (27–29 MB/s), FFS and ext4 SHRINK, ext4 GROW (102 to 150 GiB), and CREATE plus FORMAT of a second OpenBSD disklabel partition. The user later reported successful physical MOVE and GROW for FreeBSD UFS2 and NetBSD FFSv2. These are user-reported results, not independently collected logs. Application-level reread and filesystem checks are distinct from running an independent `fsck`; no independent `fsck` result is claimed here. See [TESTING](docs/TESTING.md), [installation](docs/INSTALL.md), and [release notes](CHANGELOG.md).
+- **Automated image & regression tests**: verified on OpenBSD 8.0 amd64 for 512 B and 4096 B sectors, including SHA-256 and metadata verification, ported `fsck_netbsd`/`fsck_freebsd` checks, multi-CG and sparse images up to 2 TiB, error/interruption paths, and EN/PL GUI tests.
+- **User-reported hardware tests on physical `sd1`**:
+  - 2026-12-26 (`develop-0.6`): NetBSD FFSv2 SHRINK `39.3 → 29.8 GiB`, FreeBSD UFS2 SHRINK `54.1 → 39.8 GiB`, and FreeBSD UFS2 follow-up GROW to `44.5 GiB` — all completed positively according to OPENParted's built-in verification. No separate external `fsck` on the physical disk is claimed here.
+  - Earlier (0.4 / 0.5.0): physical `sd1` CREATE, DELETE, FORMAT, MOVE (27–29 MB/s), FFS and ext4 SHRINK, ext4 GROW (102 → 150 GiB), second OpenBSD disklabel CREATE/FORMAT, and MOVE/GROW for FreeBSD UFS2 and NetBSD FFSv2 (user-reported application-level completion; no independent `fsck` claimed).
 
-A failed operation can leave a partly applied plan. Back up data before any manual device test.
+See [TESTING](docs/TESTING.md), [installation](docs/INSTALL.md), and [release notes](CHANGELOG.md). A failed device operation can leave a partly applied plan. Back up data before any manual device test.
 
 ## Licensing
 

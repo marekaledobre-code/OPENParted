@@ -20,6 +20,7 @@
 #include "pm_types.h"
 #include "pm_theme.h"
 
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -925,11 +926,11 @@ build_window(PmApp *app)
 	gtk_header_bar_set_title(GTK_HEADER_BAR(app->header),
 	    "Menedżer partycji OpenBSD");
 	gtk_header_bar_set_subtitle(GTK_HEADER_BAR(app->header),
-	    app->mode == PM_MODE_DEMO ? "Wersja 0.5.0 · tryb demonstracyjny" :
-	    app->mode == PM_MODE_IMAGE ? "Wersja 0.5.0 · obraz pliku · operacje" :
-	    app->mode == PM_MODE_DEVICE ? "Wersja 0.5.0 · urządzenie · doas" :
-	    app->mode == PM_MODE_READONLY ? "Wersja 0.5.0 · podgląd diagnostyczny" :
-	    "Wersja 0.5.0 · menedżer partycji · zapis przez doas");
+	    app->mode == PM_MODE_DEMO ? "Wersja 0.6.0-dev · tryb demonstracyjny" :
+	    app->mode == PM_MODE_IMAGE ? "Wersja 0.6.0-dev · obraz pliku · operacje" :
+	    app->mode == PM_MODE_DEVICE ? "Wersja 0.6.0-dev · urządzenie · doas" :
+	    app->mode == PM_MODE_READONLY ? "Wersja 0.6.0-dev · podgląd diagnostyczny" :
+	    "Wersja 0.6.0-dev · menedżer partycji · zapis przez doas");
 	gtk_header_bar_set_show_close_button(GTK_HEADER_BAR(app->header), TRUE);
 	gtk_window_set_titlebar(GTK_WINDOW(app->window), app->header);
 
@@ -3493,9 +3494,32 @@ resize_dry_run(PmApp *app)
 			    disk->name, letter);
 		else
 			snprintf(path, sizeof path, "<partycja %s; litera wymaga weryfikacji jądra>", p->id);
-		g_string_append_printf(text, "\nDRY RUN %s: początek LBA %llu (stały), %llu → %llu sektorów.\n",
-		    p->id, (unsigned long long)pm_partition_start_lba(p),
-		    (unsigned long long)pm_partition_size_lba(p), (unsigned long long)op->size_lba);
+		if (pm_op_is_left_resize(disk, op)) {
+			uint64_t old_start = pm_partition_start_lba(p);
+			uint64_t old_size = pm_partition_size_lba(p);
+			uint64_t old_end = old_start + old_size;
+			int overlap = op->start_lba + old_size > old_start;
+
+			g_string_append_printf(text,
+			    "\nDRY RUN %s (powiększanie w lewo): początek LBA %llu → %llu (koniec LBA %llu stały), %llu → %llu sektorów.\n",
+			    p->id, (unsigned long long)old_start,
+			    (unsigned long long)op->start_lba,
+			    (unsigned long long)old_end,
+			    (unsigned long long)old_size,
+			    (unsigned long long)op->size_lba);
+			g_string_append_printf(text,
+			    "Etap 1/2 (MOVE): kopiowanie %llu sektorów z LBA %llu na LBA %llu (%s), fsync i weryfikacja sum kontrolnych.\n",
+			    (unsigned long long)old_size,
+			    (unsigned long long)old_start,
+			    (unsigned long long)op->start_lba,
+			    pm_tr(overlap ? "obszar nakładający się" : "bez nakładania"));
+			ui_string_append(text,
+			    "Etap 2/2 (GROW): zapis nowych granic i powiększenie systemu plików:\n");
+		} else {
+			g_string_append_printf(text, "\nDRY RUN %s: początek LBA %llu (stały), %llu → %llu sektorów.\n",
+			    p->id, (unsigned long long)pm_partition_start_lba(p),
+			    (unsigned long long)pm_partition_size_lba(p), (unsigned long long)op->size_lba);
+		}
 		if (ext && (shrink || op->grow_fs)) {
 			if (!shrink && app->mode != PM_MODE_IMAGE)
 				ui_string_append(text, "Najpierw zapis większych granic i weryfikacja jądra.\n");
@@ -3521,6 +3545,18 @@ resize_dry_run(PmApp *app)
 			    "Weryfikacja tablicy alokacji klastrów FAT i aktualizacja BPB/FSInfo (%s → %llu B).\n",
 			    path, (unsigned long long)(op->size_lba * ss));
 			if (shrink) ui_string_append(text, "Dopiero potem zmniejszenie granic partycji.\n");
+		} else if (shrink && strcasecmp(p->fs, "ffsv1") == 0) {
+			const char *tool = pm_shrink_tool_path(p->fs, app->mode == PM_MODE_IMAGE);
+			if (tool != NULL)
+				g_string_append_printf(text,
+				    "Kontrola integralności i miejsca → %s -y -s %llu %s → weryfikacja FS → zmniejszenie granic partycji.\n",
+				    tool, (unsigned long long)op->size_lba, path);
+			else
+				ui_string_append(text, "Brak zaufanego narzędzia SHRINK dla ffsv1.\n");
+		} else if (shrink && pm_fs_can_shrink_offline(p->fs, app->mode == PM_MODE_IMAGE)) {
+			g_string_append_printf(text,
+			    "Migracja offline %s: fsck → utworzenie mniejszego FS (%llu B) → migracja danych i metadanych → weryfikacja SHA-256 i fsck → zapis zweryfikowanego FS → zmniejszenie granic partycji.\n",
+			    p->fs, (unsigned long long)(op->size_lba * ss));
 		} else if (op->grow_fs &&
 		    (strcasecmp(p->fs, "ufs1") == 0 || strcasecmp(p->fs, "ufs2") == 0 ||
 		    strcasecmp(p->fs, "ffsv1") == 0 || strcasecmp(p->fs, "ffsv2") == 0)) {
@@ -3543,6 +3579,9 @@ resize_dry_run(PmApp *app)
 		ui_string_append(text, app->mode == PM_MODE_IMAGE ?
 		    "Zapis tablicy/disklabel w kopii obrazu → ponowny odczyt → atomowa podmiana.\n" :
 		    "Zapis tablicy/disklabel bezpośrednio przez backend doas → ponowny odczyt i weryfikacja.\n");
+		if (pm_op_is_left_resize(disk, op))
+			ui_string_append(text,
+			    "W razie błędu dalsze etapy zostaną zatrzymane z raportem rzeczywistego stanu częściowego (bez fikcyjnego cofania).\n");
 	}
 	return g_string_free(text, FALSE);
 }
@@ -4816,16 +4855,17 @@ on_delete_clicked(GtkWidget *w, gpointer data)
 
 
 struct ResizeCtx {
-	GtkWidget *grow, *after, *warning, *dialog, *spin;
-	GtkWidget *newsizelabel, *direction;
+	GtkWidget *grow, *after, *after_label, *warning, *dialog, *spin, *summary;
+	GtkWidget *newsizelabel, *direction, *left_check, *minlabel, *maxlabel;
 	GtkWidget *bdir_label, *bdir_box, *bdir_entry, *bdir_info;
 	PmApp *app;
 	PmDisk *disk;
 	PmPartition *part;
-	uint64_t current_lba, min_lba, max_lba, align_lba;
+	uint64_t start_lba, current_lba, min_lba, max_lba, align_lba;
+	uint64_t left_min_start, left_max_lba, free_before_lba;
 	uint32_t sector_size;
-	int fs_resize;
-	int ext, ffs, fat, ntfs, mounted;
+	int fs_resize, can_left, left_mode;
+	int ext, ffs, offline_bsd, fat, ntfs, mounted;
 	int updating, last_growing;
 };
 
@@ -4833,58 +4873,63 @@ static void
 pick_default_ffs_backup_dir(const PmDisk *disk, const PmPartition *part,
     char *out, size_t outlen)
 {
-	const char *home = getenv("HOME");
-	const char *cands[3];
-	size_t nc = 0, i;
-	uint64_t best_avail = 0;
-	char best[PM_TEXT_LEN] = "";
-
-	if (home != NULL && home[0] == '/')
-		cands[nc++] = home;
-	cands[nc++] = "/var/tmp";
-	cands[nc++] = "/tmp";
-	for (i = 0; i < nc; i++) {
-		uint64_t avail = 0;
-		char err[128];
-
-		if (access(cands[i], W_OK | X_OK) != 0)
-			continue;
-		if (pm_backup_dir_validate(cands[i], disk, part, &avail,
-		    err, sizeof err) != 0)
-			continue;
-		if (best[0] == '\0' || avail > best_avail) {
-			best_avail = avail;
-			snprintf(best, sizeof best, "%s", cands[i]);
-		}
-	}
-	snprintf(out, outlen, "%s", best[0] != '\0' ? best : "/var/tmp");
+	(void)pm_backup_dir_pick_default(disk, part, 0, out, outlen);
 }
 
 static void
 resize_update_backup_info(struct ResizeCtx *ctx)
 {
+	struct statfs sfs;
 	const char *dir;
 	uint64_t avail = 0;
-	char err[256] = "", human[32], msg[320];
+	int separate_disk = 0;
+	char resolved[PATH_MAX], bdisk[PM_NAME_LEN], blet[4];
+	char err[320] = "", human[32], msg[384];
 
 	if (ctx->bdir_entry == NULL || ctx->bdir_info == NULL)
 		return;
 	dir = gtk_entry_get_text(GTK_ENTRY(ctx->bdir_entry));
+	if (dir == NULL || dir[0] == '\0') {
+		gtk_label_set_text(GTK_LABEL(ctx->bdir_info),
+		    pm_tr("Brak bezpiecznego katalogu domyślnego — wybierz "
+		    "trwały katalog poza /tmp, /var/tmp i zmniejszanym "
+		    "systemem plików (najlepiej na osobnym dysku)."));
+		return;
+	}
 	if (pm_backup_dir_validate(dir, ctx->disk, ctx->part, &avail,
 	    err, sizeof err) != 0) {
+		pm_tr_buffer(err, sizeof err);
 		gtk_label_set_text(GTK_LABEL(ctx->bdir_info), err);
 		return;
 	}
-	if (access(dir, W_OK | X_OK) != 0) {
+	if (realpath(dir, resolved) == NULL)
+		strlcpy(resolved, dir, sizeof resolved);
+	if (access(resolved, W_OK | X_OK) != 0) {
 		snprintf(msg, sizeof msg,
 		    "Brak uprawnień zapisu dla użytkownika w %s (backend użyje root, sprawdź katalog).",
 		    dir);
+		pm_tr_buffer(msg, sizeof msg);
 		gtk_label_set_text(GTK_LABEL(ctx->bdir_info), msg);
 		return;
 	}
+	if (statfs(resolved, &sfs) == 0 &&
+	    strncmp(sfs.f_mntfromname, "/dev/", 5) == 0 &&
+	    pm_dev_to_disk(sfs.f_mntfromname, bdisk, sizeof bdisk, blet,
+	    sizeof blet) == 0 && ctx->disk != NULL &&
+	    ctx->disk->name[0] != '\0') {
+		if (strcmp(bdisk, ctx->disk->name) != 0 &&
+		    strncmp(bdisk, "vnd", 3) != 0 &&
+		    strncmp(bdisk, "svnd", 4) != 0 &&
+		    strncmp(bdisk, "rd", 2) != 0)
+			separate_disk = 1;
+	}
 	pm_human_iec(avail, human, sizeof human);
-	snprintf(msg, sizeof msg, "Dostępne miejsce w %s: %s (poza zmniejszaną partycją)",
+	snprintf(msg, sizeof msg,
+	    separate_disk ?
+	    "Dostępne miejsce w %s: %s (osobny dysk — zalecane)" :
+	    "Dostępne miejsce w %s: %s (ten sam dysk — zalecany osobny dysk fizyczny)",
 	    dir, human);
+	pm_tr_buffer(msg, sizeof msg);
 	gtk_label_set_text(GTK_LABEL(ctx->bdir_info), msg);
 }
 
@@ -4924,16 +4969,18 @@ static void
 resize_spin_changed(GtkSpinButton *spin, gpointer data)
 {
 	struct ResizeCtx *ctx = data;
-	uint64_t n, snapped, delta;
-	char space[128], details[192], direction[192];
+	uint64_t n, snapped, delta, lo, hi;
+	char space[128], details[192], direction[256];
 	int growing;
 
 	if (ctx->updating)
 		return;
+	lo = ctx->left_mode ? ctx->current_lba : ctx->min_lba;
+	hi = ctx->left_mode ? ctx->left_max_lba : ctx->max_lba;
 	n = (uint64_t)gtk_spin_button_get_value(spin);
 	if (n != ctx->current_lba) {
 		snapped = pm_partition_resize_snap(ctx->disk, ctx->part, n,
-		    ctx->min_lba, ctx->max_lba);
+		    lo, hi);
 		if (snapped != n) {
 			ctx->updating = 1;
 			gtk_spin_button_set_value(spin, (double)snapped);
@@ -4949,6 +4996,50 @@ resize_spin_changed(GtkSpinButton *spin, gpointer data)
 	    sizeof details);
 	pm_tr_buffer(details, sizeof details);
 	gtk_label_set_text(GTK_LABEL(ctx->newsizelabel), details);
+	if (ctx->left_mode) {
+		uint64_t new_start = ctx->start_lba - delta;
+		uint64_t old_end = ctx->start_lba + ctx->current_lba;
+		uint64_t rem = new_start > ctx->left_min_start ?
+		    new_start - ctx->left_min_start : 0;
+
+		if (growing)
+			snprintf(direction, sizeof direction,
+			    "Powiększenie w lewo o %llu sektorów (start LBA %llu, koniec LBA %llu stały)",
+			    (unsigned long long)delta,
+			    (unsigned long long)new_start,
+			    (unsigned long long)old_end);
+		else
+			snprintf(direction, sizeof direction, "Bez zmian");
+		gtk_label_set_text(GTK_LABEL(ctx->direction), direction);
+		pm_size_details(rem * ctx->sector_size, ctx->sector_size,
+		    space, sizeof space);
+		pm_tr_buffer(space, sizeof space);
+		gtk_label_set_text(GTK_LABEL(ctx->after), space);
+		gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ctx->grow), TRUE);
+		gtk_widget_set_sensitive(ctx->grow, FALSE);
+		ctx->last_growing = growing;
+		if (ctx->bdir_label != NULL && ctx->bdir_box != NULL &&
+		    ctx->bdir_info != NULL) {
+			gtk_widget_set_visible(ctx->bdir_label, FALSE);
+			gtk_widget_set_visible(ctx->bdir_box, FALSE);
+			gtk_widget_set_visible(ctx->bdir_info, FALSE);
+		}
+		if (growing) {
+			char wmsg[512];
+			int overlap = new_start + ctx->current_lba > ctx->start_lba;
+
+			snprintf(wmsg, sizeof wmsg,
+			    "RESIZE w lewo (2 etapy, jedno APPLY): 1) MOVE — przeniesienie danych na LBA %llu z weryfikacją sum kontrolnych (%s); 2) GROW — zapis granic i powiększenie %s. W razie błędu dalsze etapy zostaną zatrzymane bez fikcyjnego cofania.",
+			    (unsigned long long)new_start,
+			    pm_tr(overlap ? "obszar nakładający się" : "bez nakładania"),
+			    ctx->part->fs);
+			gtk_label_set_text(GTK_LABEL(ctx->warning), wmsg);
+		} else {
+			gtk_label_set_text(GTK_LABEL(ctx->warning),
+			    "Wybierz większy rozmiar, aby powiększyć partycję w lewo (etap 1/2 MOVE, etap 2/2 GROW).");
+		}
+		return;
+	}
 	if (growing && ctx->ffs && ctx->part->ffs_group_bytes != 0) {
 		char fs_size[64];
 		pm_human_iec(pm_ffs_grow_size(ctx->part, n * ctx->sector_size),
@@ -4981,7 +5072,7 @@ resize_spin_changed(GtkSpinButton *spin, gpointer data)
 		gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ctx->grow), FALSE);
 	ctx->last_growing = growing;
 	if (ctx->bdir_label != NULL && ctx->bdir_box != NULL && ctx->bdir_info != NULL) {
-		gboolean show_bdir = ctx->ffs && n < ctx->current_lba;
+		gboolean show_bdir = (ctx->ffs || ctx->offline_bsd) && n < ctx->current_lba;
 		gtk_widget_set_visible(ctx->bdir_label, show_bdir);
 		gtk_widget_set_visible(ctx->bdir_box, show_bdir);
 		gtk_widget_set_visible(ctx->bdir_info, show_bdir);
@@ -5015,6 +5106,16 @@ resize_spin_changed(GtkSpinButton *spin, gpointer data)
 		    "NTFS: weryfikacja ntfsresize -n, zmiana rozmiaru ntfsresize "
 		    "oraz niezależna weryfikacja sektora rozruchowego NTFS.\n"
 		    "Przy zmniejszaniu najpierw zmniejszany jest system plików.");
+	else if (ctx->part != NULL && strcasecmp(ctx->part->fs, "ffsv1") == 0 && n < ctx->current_lba)
+		gtk_label_set_text(GTK_LABEL(ctx->warning),
+		    "FFSv1 (SHRINK): kontrola integralności i miejsca → relokacja danych przez resize_netbsd → "
+		    "weryfikacja integralności i rozmiaru → zmniejszenie granic partycji.");
+	else if (ctx->part != NULL &&
+	    pm_fs_can_shrink_offline(ctx->part->fs, ctx->disk != NULL && ctx->disk->image_backed) &&
+	    n < ctx->current_lba)
+		gtk_label_set_text(GTK_LABEL(ctx->warning),
+		    "BSD SHRINK (migracja offline): fsck źródła → utworzenie mniejszego FS → migracja danych i metadanych → "
+		    "niezależna weryfikacja SHA-256 i fsck → zapis zweryfikowanego FS → zmniejszenie granic partycji.");
 	else if (ctx->fat && (n < ctx->current_lba || (growing && ctx->fs_resize)))
 		gtk_label_set_text(GTK_LABEL(ctx->warning),
 		    "FAT16/FAT32: weryfikacja wolnych klastrów w tablicy FAT oraz "
@@ -5048,6 +5149,87 @@ resize_spin_changed(GtkSpinButton *spin, gpointer data)
 		    "potwierdzenia pustej zawartości całego obszaru.");
 }
 
+
+static void
+resize_update_summary(const struct ResizeCtx *ctx)
+{
+	char text[1400], now[128], minb[192], maxb[192], free_before[128], align_info[160];
+	uint64_t lo, hi;
+
+	if (ctx->summary == NULL)
+		return;
+	lo = ctx->left_mode ? ctx->current_lba : ctx->min_lba;
+	hi = ctx->left_mode ? ctx->left_max_lba : ctx->max_lba;
+	pm_size_details(ctx->part->size, ctx->sector_size, now, sizeof now);
+	pm_tr_buffer(now, sizeof now);
+	pm_size_details(lo * ctx->sector_size, ctx->sector_size, minb, sizeof minb);
+	pm_tr_buffer(minb, sizeof minb);
+	pm_size_details(hi * ctx->sector_size, ctx->sector_size, maxb, sizeof maxb);
+	pm_tr_buffer(maxb, sizeof maxb);
+	pm_size_details(ctx->free_before_lba * ctx->sector_size,
+	    ctx->sector_size, free_before, sizeof free_before);
+	pm_tr_buffer(free_before, sizeof free_before);
+	snprintf(align_info, sizeof align_info,
+	    "Zakres: %llu..%llu sektorów, wyrównanie %llu sektorów%s",
+	    (unsigned long long)lo, (unsigned long long)hi,
+	    (unsigned long long)ctx->align_lba,
+	    ctx->align_lba == 1 ? " (disklabel)" : " (1 MiB)");
+	if (ctx->left_mode)
+		snprintf(text, sizeof text,
+		    "%s\nAktualny rozmiar: %s\nMinimum geometryczne: %s\n"
+		    "Maksymalny dostępny rozmiar: %s\n%s\n"
+		    "Początek: LBA %llu → min. LBA %llu (przesuwany w lewo; koniec LBA %llu stały)\n"
+		    "Wolne przed partycją: %s",
+		    ctx->part->id, now, minb, maxb, align_info,
+		    (unsigned long long)ctx->start_lba,
+		    (unsigned long long)ctx->left_min_start,
+		    (unsigned long long)(ctx->start_lba + ctx->current_lba),
+		    free_before);
+	else
+		snprintf(text, sizeof text,
+		    "%s\nAktualny rozmiar: %s\nMinimum geometryczne: %s\n"
+		    "Maksymalny dostępny rozmiar: %s\n%s\n"
+		    "Początek: LBA %llu (stały podczas RESIZE; dla miejsca przed partycją użyj „Przenieś…”, APPLY, potem RESIZE)\n"
+		    "Wolne przed partycją: %s",
+		    ctx->part->id, now, minb, maxb, align_info,
+		    (unsigned long long)ctx->start_lba, free_before);
+	gtk_label_set_text(GTK_LABEL(ctx->summary), text);
+}
+
+static void
+resize_left_toggled(GtkToggleButton *btn, gpointer data)
+{
+	struct ResizeCtx *ctx = data;
+	char minb[192], maxb[192];
+	uint64_t lo, hi;
+
+	ctx->left_mode = gtk_toggle_button_get_active(btn) ? 1 : 0;
+	lo = ctx->left_mode ? ctx->current_lba : ctx->min_lba;
+	hi = ctx->left_mode ? ctx->left_max_lba : ctx->max_lba;
+	ctx->updating = 1;
+	gtk_spin_button_set_range(GTK_SPIN_BUTTON(ctx->spin),
+	    (double)lo, (double)hi);
+	gtk_spin_button_set_value(GTK_SPIN_BUTTON(ctx->spin),
+	    (double)ctx->current_lba);
+	ctx->updating = 0;
+	if (ctx->after_label != NULL)
+		gtk_label_set_text(GTK_LABEL(ctx->after_label),
+		    ctx->left_mode ?
+		    "Dostępne wolne przed partycją po zmianie:" :
+		    "Dostępne wolne za partycją po zmianie:");
+	if (ctx->minlabel != NULL && ctx->maxlabel != NULL) {
+		pm_size_details(lo * ctx->sector_size, ctx->sector_size,
+		    minb, sizeof minb);
+		pm_tr_buffer(minb, sizeof minb);
+		pm_size_details(hi * ctx->sector_size, ctx->sector_size,
+		    maxb, sizeof maxb);
+		pm_tr_buffer(maxb, sizeof maxb);
+		gtk_label_set_text(GTK_LABEL(ctx->minlabel), minb);
+		gtk_label_set_text(GTK_LABEL(ctx->maxlabel), maxb);
+	}
+	resize_update_summary(ctx);
+	resize_spin_changed(GTK_SPIN_BUTTON(ctx->spin), ctx);
+}
 
 static gboolean
 resize_selftest_probe(gpointer data)
@@ -5120,12 +5302,12 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 	GtkWidget *dialog, *grid, *spin, *grow, *label;
 	GtkWidget *minlabel, *maxlabel;
 	uint64_t minimum, maximum, before, lower, start, current, align, step;
-	uint64_t selected;
+	uint64_t selected, left_min_start = 0, left_max_lba = 0;
 	uint32_t ss;
 	size_t i, count;
-	int shrink = 0, growth = 0, ext, ffs, fat, mounted, growing;
-	char reason[768], text[1400], now[128], min[192], max[192];
-	char free_before[128], align_info[160], where[PM_TEXT_LEN];
+	int shrink = 0, growth = 0, can_left = 0, ext, ffs, fat, mounted, growing;
+	char reason[768], left_reason[512] = "", min[192], max[192];
+	char where[PM_TEXT_LEN];
 	PmOperation op;
 	PmBackendCaps caps;
 	struct ResizeCtx ctx;
@@ -5151,8 +5333,23 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 		app_error(app, "Brak dostępnej zmiany rozmiaru", reason);
 		return;
 	}
-	if (!shrink && !growth) {
-		app_error(app, "Brak dostępnej zmiany rozmiaru", reason);
+	pm_backend_caps_probe(&caps);
+	caps.image_backend = app->mode == PM_MODE_IMAGE;
+	caps.device_backend = app->mode == PM_MODE_DEVICE;
+	can_left = pm_partition_can_resize_left(disk, part, &caps,
+	    &left_min_start, &left_max_lba, left_reason, sizeof left_reason) == 0;
+	if (!shrink && !growth && !can_left) {
+		if (left_reason[0] != '\0') {
+			char combined[1400];
+
+			pm_tr_buffer(reason, sizeof reason);
+			pm_tr_buffer(left_reason, sizeof left_reason);
+			snprintf(combined, sizeof combined, "%s\n%s: %s",
+			    reason, pm_tr("Powiększanie w lewo"), left_reason);
+			app_error(app, "Brak dostępnej zmiany rozmiaru", combined);
+		} else {
+			app_error(app, "Brak dostępnej zmiany rozmiaru", reason);
+		}
 		return;
 	}
 	start = pm_partition_start_lba(part);
@@ -5160,7 +5357,8 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 	ss = part->sector_size != 0 ? part->sector_size : disk->sector_size;
 	align = pm_partition_resize_alignment(disk, part);
 	/* doubles represent all sector counts exactly up to 2^53. */
-	if (maximum > 9007199254740991ULL) {
+	if (maximum > 9007199254740991ULL ||
+	    (can_left && left_max_lba > 9007199254740991ULL)) {
 		app_error(app, "Rozmiar poza zakresem GUI", "Użyj narzędzia z dokładną arytmetyką całkowitą.");
 		return;
 	}
@@ -5181,26 +5379,10 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 			lower = end;
 	}
 	before = start >= lower ? start - lower : 0;
-	pm_size_details(part->size, ss, now, sizeof now);
-	pm_tr_buffer(now, sizeof now);
 	pm_size_details(maximum * ss, ss, max, sizeof max);
 	pm_tr_buffer(max, sizeof max);
 	pm_size_details(minimum * ss, ss, min, sizeof min);
 	pm_tr_buffer(min, sizeof min);
-	pm_size_details(before * ss, ss, free_before, sizeof free_before);
-	pm_tr_buffer(free_before, sizeof free_before);
-	snprintf(align_info, sizeof align_info,
-	    "Zakres: %llu..%llu sektorów, wyrównanie %llu sektorów%s",
-	    (unsigned long long)minimum, (unsigned long long)maximum,
-	    (unsigned long long)align,
-	    align == 1 ? " (disklabel)" : " (1 MiB)");
-	snprintf(text, sizeof text,
-	    "%s\nAktualny rozmiar: %s\nMinimum geometryczne: %s\n"
-	    "Maksymalny dostępny rozmiar: %s\n%s\n"
-	    "Początek: LBA %llu (stały podczas RESIZE; dla miejsca przed partycją użyj „Przenieś…”, APPLY, potem RESIZE)\n"
-	    "Wolne przed partycją: %s",
-	    part->id, now, min, max, align_info,
-	    (unsigned long long)start, free_before);
 	dialog = gtk_dialog_new_with_buttons(pm_tr("Zmień rozmiar partycji"), GTK_WINDOW(app->window),
 	    GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
 	    pm_tr("Anuluj"), GTK_RESPONSE_CANCEL, pm_tr("Dodaj do kolejki"), GTK_RESPONSE_OK, NULL);
@@ -5208,7 +5390,7 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 	gtk_grid_set_row_spacing(GTK_GRID(grid), 8);
 	gtk_grid_set_column_spacing(GTK_GRID(grid), 10);
 	gtk_container_set_border_width(GTK_CONTAINER(grid), 12);
-	label = gtk_label_new(text);
+	label = gtk_label_new("");
 	gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
 	gtk_label_set_line_wrap(GTK_LABEL(label), TRUE);
 	gtk_grid_attach(GTK_GRID(grid), label, 0, 0, 2, 1);
@@ -5216,21 +5398,34 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 	step = pm_disk_alignment_lba(disk);
 	if (step == 0)
 		step = align != 0 ? align : 1;
-	spin = gtk_spin_button_new_with_range((double)minimum, (double)maximum,
+	memset(&ctx, 0, sizeof ctx);
+	ctx.can_left = can_left;
+	ctx.left_mode = can_left && !shrink && !growth;
+	ctx.summary = label;
+	ctx.start_lba = start;
+	ctx.left_min_start = left_min_start;
+	ctx.left_max_lba = left_max_lba;
+	ctx.free_before_lba = before;
+	spin = gtk_spin_button_new_with_range(
+	    ctx.left_mode ? (double)current : (double)minimum,
+	    ctx.left_mode ? (double)left_max_lba : (double)maximum,
 	    (double)step);
 	gtk_spin_button_set_digits(GTK_SPIN_BUTTON(spin), 0);
 	gtk_spin_button_set_value(GTK_SPIN_BUTTON(spin), (double)current);
 	gtk_grid_attach(GTK_GRID(grid), spin, 1, 1, 1, 1);
+	ctx.spin = spin;
 	ctx.newsizelabel = gtk_label_new("");
 	gtk_grid_attach(GTK_GRID(grid), ctx.newsizelabel, 0, 2, 2, 1);
 	gtk_grid_attach(GTK_GRID(grid), gtk_label_new("Kierunek:"), 0, 3, 1, 1);
 	ctx.direction = gtk_label_new("");
 	gtk_grid_attach(GTK_GRID(grid), ctx.direction, 1, 3, 1, 1);
-	gtk_grid_attach(GTK_GRID(grid), gtk_label_new("Dostępne wolne za partycją po zmianie:"), 0, 4, 1, 1);
+	ctx.after_label = gtk_label_new(ctx.left_mode ?
+	    "Dostępne wolne przed partycją po zmianie:" :
+	    "Dostępne wolne za partycją po zmianie:");
+	gtk_grid_attach(GTK_GRID(grid), ctx.after_label, 0, 4, 1, 1);
 	ctx.after = gtk_label_new("");
 	gtk_grid_attach(GTK_GRID(grid), ctx.after, 1, 4, 1, 1);
 	grow = gtk_check_button_new_with_label("Powiększ także system plików");
-	pm_backend_caps_probe(&caps);
 	ctx.ntfs = strcasecmp(part->fs, "NTFS") == 0 && part->fs_confirmed;
 	ctx.fs_resize = (ext && part->ext_resize_ready && pm_ext_resize_available()) ||
 	    (ctx.ntfs && pm_ntfs_resize_available()) ||
@@ -5245,6 +5440,8 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 	ctx.sector_size = ss;
 	ctx.ext = ext;
 	ctx.ffs = ffs;
+	ctx.offline_bsd = app->mode != PM_MODE_IMAGE &&
+	    pm_fs_can_shrink_offline(part->fs, 0);
 	ctx.fat = fat;
 	ctx.mounted = mounted;
 	ctx.disk = disk;
@@ -5258,15 +5455,31 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 	ctx.bdir_info = NULL;
 	if (ctx.fs_resize)
 		gtk_grid_attach(GTK_GRID(grid), grow, 0, 5, 2, 1);
-	if (ffs && part->kind == PM_KIND_LABEL && app->mode != PM_MODE_IMAGE && shrink) {
+	if (can_left) {
+		ctx.left_check = gtk_check_button_new_with_label(
+		    "Powiększ w lewo (przesuń początek i powiększ system plików)");
+		gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ctx.left_check),
+		    ctx.left_mode);
+		if (!shrink && !growth)
+			gtk_widget_set_sensitive(ctx.left_check, FALSE);
+		gtk_grid_attach(GTK_GRID(grid), ctx.left_check, 0, 11, 2, 1);
+		g_signal_connect(ctx.left_check, "toggled",
+		    G_CALLBACK(resize_left_toggled), &ctx);
+	}
+	if (((ffs && part->kind == PM_KIND_LABEL) || ctx.offline_bsd) &&
+	    app->mode != PM_MODE_IMAGE && shrink) {
 		char def_bdir[PM_TEXT_LEN];
 		GtkWidget *browse_btn;
 
 		pick_default_ffs_backup_dir(disk, part, def_bdir, sizeof def_bdir);
-		ctx.bdir_label = gtk_label_new("Katalog kopii dump (SHRINK FFS):");
+		ctx.bdir_label = gtk_label_new(ctx.offline_bsd ?
+		    "Katalog roboczy (BSD SHRINK):" :
+		    "Katalog kopii dump (SHRINK FFS):");
 		gtk_label_set_xalign(GTK_LABEL(ctx.bdir_label), 0.0f);
 		ctx.bdir_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
 		ctx.bdir_entry = gtk_entry_new();
+		gtk_entry_set_placeholder_text(GTK_ENTRY(ctx.bdir_entry),
+		    pm_tr("Wybierz trwały katalog poza /tmp i /var/tmp…"));
 		gtk_entry_set_text(GTK_ENTRY(ctx.bdir_entry), def_bdir);
 		gtk_widget_set_hexpand(ctx.bdir_entry, TRUE);
 		browse_btn = gtk_button_new_with_label("Wybierz…");
@@ -5282,28 +5495,48 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 		    G_CALLBACK(resize_bdir_changed), &ctx);
 		g_signal_connect(browse_btn, "clicked",
 		    G_CALLBACK(resize_bdir_browse), &ctx);
+		resize_update_backup_info(&ctx);
 	}
 	ctx.warning = gtk_label_new("");
 	gtk_label_set_line_wrap(GTK_LABEL(ctx.warning), TRUE);
 	gtk_label_set_xalign(GTK_LABEL(ctx.warning), 0.0f);
 	gtk_grid_attach(GTK_GRID(grid), ctx.warning, 0, 6, 2, 1);
-	label = gtk_label_new(reason);
+	if (!can_left && before > 0 && left_reason[0] != '\0') {
+		char info[1400];
+
+		pm_tr_buffer(reason, sizeof reason);
+		pm_tr_buffer(left_reason, sizeof left_reason);
+		snprintf(info, sizeof info, "%s\n%s: %s",
+		    reason, pm_tr("Powiększanie w lewo"), left_reason);
+		label = gtk_label_new(info);
+	} else {
+		label = gtk_label_new(reason);
+	}
 	gtk_label_set_line_wrap(GTK_LABEL(label), TRUE);
 	gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
 	gtk_grid_attach(GTK_GRID(grid), label, 0, 7, 2, 1);
 	/* Dodatkowe, czytelne etykiety zakresu obok pól liczbowych. */
+	if (ctx.left_mode) {
+		pm_size_details(current * ss, ss, min, sizeof min);
+		pm_tr_buffer(min, sizeof min);
+		pm_size_details(left_max_lba * ss, ss, max, sizeof max);
+		pm_tr_buffer(max, sizeof max);
+	}
 	minlabel = gtk_label_new(min);
 	maxlabel = gtk_label_new(max);
+	ctx.minlabel = minlabel;
+	ctx.maxlabel = maxlabel;
 	gtk_widget_set_tooltip_text(minlabel, "Minimum geometryczne; dla ext nie jest to minimum zawartości FS.");
 	gtk_widget_set_tooltip_text(maxlabel, "Najbliższa przeszkoda lub koniec kontenera.");
 	gtk_grid_attach(GTK_GRID(grid), minlabel, 0, 8, 1, 1);
 	gtk_grid_attach(GTK_GRID(grid), maxlabel, 1, 8, 1, 1);
+	resize_update_summary(&ctx);
 	g_signal_connect(spin, "value-changed", G_CALLBACK(resize_spin_changed), &ctx);
 	resize_spin_changed(GTK_SPIN_BUTTON(spin), &ctx);
 	gtk_container_add(GTK_CONTAINER(gtk_dialog_get_content_area(GTK_DIALOG(dialog))), grid);
 	gtk_widget_show_all(dialog);
 	if (ctx.bdir_label != NULL) {
-		gboolean show_bdir = ctx.ffs && current > minimum &&
+		gboolean show_bdir = (ctx.ffs || ctx.offline_bsd) && current > minimum &&
 		    (uint64_t)gtk_spin_button_get_value(GTK_SPIN_BUTTON(spin)) < current;
 		gtk_widget_set_visible(ctx.bdir_label, show_bdir);
 		gtk_widget_set_visible(ctx.bdir_box, show_bdir);
@@ -5317,9 +5550,12 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 	}
 	response = gtk_dialog_run(GTK_DIALOG(dialog));
 	if (response == GTK_RESPONSE_OK) {
+		uint64_t lo = ctx.left_mode ? current : minimum;
+		uint64_t hi = ctx.left_mode ? left_max_lba : maximum;
+
 		selected = (uint64_t)gtk_spin_button_get_value(GTK_SPIN_BUTTON(spin));
 		selected = pm_partition_resize_snap(disk, part, selected,
-		    minimum, maximum);
+		    lo, hi);
 		growing = selected > current;
 		if (selected == current) {
 			gtk_widget_destroy(dialog);
@@ -5345,18 +5581,20 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 		op.level = part->kind;
 		snprintf(op.target_id, sizeof op.target_id, "%s", part->id);
 		snprintf(op.fs, sizeof op.fs, "%s", part->fs);
-		op.start_lba = start;
+		op.start_lba = ctx.left_mode ? (start + current) - selected : start;
 		op.size_lba = selected;
-		op.grow_fs = ctx.fs_resize && growing &&
-		    gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(grow));
-		if (ffs && !growing && ctx.bdir_entry != NULL) {
+		op.grow_fs = ctx.left_mode ? 1 : (ctx.fs_resize && growing &&
+		    gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(grow)));
+		if ((ffs || ctx.offline_bsd) && !growing && ctx.bdir_entry != NULL) {
 			const char *bdir = gtk_entry_get_text(GTK_ENTRY(ctx.bdir_entry));
 			char berr[256] = "";
 
 			if (pm_backup_dir_validate(bdir, disk, part, NULL,
 			    berr, sizeof berr) != 0) {
 				gtk_widget_destroy(dialog);
-				app_error(app, "Nieprawidłowy katalog kopii dump", berr);
+				app_error(app, ctx.offline_bsd ?
+				    "Nieprawidłowy katalog roboczy" :
+				    "Nieprawidłowy katalog kopii dump", berr);
 				return;
 			}
 			snprintf(op.backup_dir, sizeof op.backup_dir, "%s", bdir);
@@ -6419,16 +6657,24 @@ show_format_progress(PmApp *app, unsigned stage, unsigned percent)
 	static const char *names[] = {
 		"Kopiowanie pozostałych danych obrazu", "Tworzenie systemu plików",
 		"Zapis struktur systemu plików", "Synchronizacja zapisu",
-		"Weryfikacja systemu plików", "Ponowny odczyt geometrii"
+		"Weryfikacja systemu plików", "Ponowny odczyt geometrii",
+		"Kontrola integralności i dostępnego miejsca",
+		"Relokacja danych i zmniejszanie systemu plików",
+		"Weryfikacja integralności i rozmiaru systemu plików",
+		"Zapis zweryfikowanego systemu plików",
+		"Zmniejszanie granic partycji",
+		"Ponowny odczyt i aktualizacja wolnego miejsca"
 	};
-	char label[128];
+	char label[192];
 
 	if (stage >= G_N_ELEMENTS(names) || percent > 99 || !app->progress_bar)
 		return;
 	app->move_progress_active = TRUE;
 	gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(app->progress_bar),
 	    percent / 100.0);
-	snprintf(label, sizeof label, "FORMAT — %s (%u%%)", names[stage], percent);
+	snprintf(label, sizeof label, "%s — %s (%u%%)",
+	    stage >= PM_SHRINK_CHECK ? "SHRINK" : "FORMAT",
+	    pm_tr(names[stage]), percent);
 	if (app->progress_label)
 		gtk_label_set_text(GTK_LABEL(app->progress_label), label);
 }
@@ -7505,7 +7751,7 @@ app_update_queue_window(PmApp *app)
 	for (i = 0; i < app->plan.count; i++) {
 		char desc[512];
 
-		pm_op_describe_translated(&app->plan.ops[i], desc, sizeof desc, pm_tr);
+		pm_op_describe_for_disk_translated(base, &app->plan.ops[i], desc, sizeof desc, pm_tr);
 		g_string_append_printf(text, "  %zu. %s\n", i + 1, desc);
 	}
 	{

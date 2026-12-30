@@ -79,9 +79,9 @@ test_backup_dir_validation(void)
 		chk(pm_backup_dir_validate(home, &sd0, &p_sd0l, &avail, err, sizeof err) != 0,
 		    "bdir: rejects $HOME when shrinking its own partition sd0l");
 	}
-	chk(pm_backup_dir_validate("/var/tmp", &sd1, &p_sd1a, &avail, err, sizeof err) == 0 &&
-	    avail > 1024ULL * 1024 * 1024,
-	    "bdir: accepts /var/tmp for sd1a with >1 GiB free");
+	chk(pm_backup_dir_validate("/var/tmp", &sd1, &p_sd1a, &avail, err, sizeof err) != 0 &&
+	    pm_backup_dir_validate("/var/tmp/sub", &sd1, &p_sd1a, &avail, err, sizeof err) != 0,
+	    "bdir: rejects /var/tmp and /var/tmp/sub");
 }
 
 static void
@@ -97,7 +97,7 @@ test_sd1_ffs_shrink_plan_and_backend_unveil(void)
 	char tdir[] = "/tmp/pm_ffs_plan_test.XXXXXX";
 	char ppath[256];
 	const char *home = getenv("HOME");
-	const char *bdir = (home != NULL && home[0] == '/') ? home : "/var/tmp";
+	const char *bdir = (home != NULL && home[0] == '/') ? home : "";
 	pid_t pid;
 	int st = -1;
 

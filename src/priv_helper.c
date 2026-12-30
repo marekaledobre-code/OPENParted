@@ -24,11 +24,13 @@
 #include <string.h>
 #include <unistd.h>
 
-#include "pm_identity.h"
 #include "pm_ffs.h"
+#include "pm_identity.h"
 
-#define OUT_SIZE (256 * 1024)
-#define TOOL_TIMEOUT_MS 10000
+#define OUT_SIZE		(256 * 1024)
+#define TOOL_TIMEOUT_MS		10000
+#define MAX_EBR_RANGES		64
+#define MAX_PROBE_RANGES	256
 
 /*
  * OpenBSD 8.0: libc abortuje program setgid/setuid, jeśli binarka nie
@@ -36,6 +38,48 @@
  * Pomocnik jest instalowany wyłącznie jako setgid operator.
  */
 mode_t _permit_setugid = S_ISGID;
+
+struct probe_range {
+	uint64_t	start;
+	uint64_t	size;
+};
+
+struct ext_cache {
+	int		probed;
+	const char     *fs;
+	int		ready;
+};
+
+static uint16_t
+le_u16(const unsigned char *p)
+{
+	return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static uint32_t
+le_u32(const unsigned char *p)
+{
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+	    ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t
+le_u64(const unsigned char *p)
+{
+	return (uint64_t)le_u32(p) | ((uint64_t)le_u32(p + 4) << 32);
+}
+
+static int
+is_pow2(uint32_t v)
+{
+	return v != 0 && (v & (v - 1)) == 0;
+}
+
+static int
+is_mbr_extended(uint8_t t)
+{
+	return t == 0x05 || t == 0x0f || t == 0x85;
+}
 
 static int
 valid_device(const char *dev)
@@ -45,9 +89,7 @@ valid_device(const char *dev)
 	if (dev == NULL)
 		return 0;
 	len = strlen(dev);
-	if (len < 2 || len > 15)
-		return 0;
-	if (!islower((unsigned char)dev[0]))
+	if (len < 2 || len > 15 || !islower((unsigned char)dev[0]))
 		return 0;
 	for (i = 1; i < len; i++) {
 		if (!islower((unsigned char)dev[i]) &&
@@ -55,6 +97,33 @@ valid_device(const char *dev)
 			return 0;
 	}
 	return 1;
+}
+
+static int
+open_raw_device(const char *device, int *errp)
+{
+	char path[64];
+	struct stat st;
+	int fd;
+
+	if (snprintf(path, sizeof path, "/dev/r%sc", device) >=
+	    (int)sizeof path) {
+		if (errp != NULL)
+			*errp = ENAMETOOLONG;
+		return -1;
+	}
+	if ((fd = open(path, O_RDONLY)) < 0) {
+		if (errp != NULL)
+			*errp = errno;
+		return -1;
+	}
+	if (fstat(fd, &st) != 0 || !S_ISCHR(st.st_mode)) {
+		close(fd);
+		if (errp != NULL)
+			*errp = EINVAL;
+		return -1;
+	}
+	return fd;
 }
 
 static int
@@ -75,10 +144,9 @@ static int
 run_tool(const char *path, const char *flag, const char *device, char *out,
     size_t outlen, int *exit_status)
 {
-	int pipefd[2];
+	int pipefd[2], status, timed_out = 0;
 	pid_t pid;
 	size_t used = 0;
-	int status, timed_out = 0;
 	char *argv[4];
 	char *envp[] = {
 		(char *)"PATH=/sbin:/usr/sbin:/bin:/usr/bin",
@@ -94,38 +162,32 @@ run_tool(const char *path, const char *flag, const char *device, char *out,
 	}
 	if (pipe(pipefd) != 0)
 		return -1;
-	pid = fork();
-	if (pid < 0) {
+	if ((pid = fork()) < 0) {
 		close(pipefd[0]);
 		close(pipefd[1]);
 		return -1;
 	}
 	if (pid == 0) {
+		int argc = 0;
+
 		close(pipefd[0]);
 		dup2(pipefd[1], STDERR_FILENO);
 		dup2(pipefd[1], STDOUT_FILENO);
 		close(pipefd[1]);
-		argv[0] = (char *)path;
-		if (flag != NULL) {
-			argv[1] = (char *)flag;
-			argv[2] = (char *)device;
-			argv[3] = NULL;
-		} else {
-			argv[1] = (char *)device;
-			argv[2] = NULL;
-		}
+		argv[argc++] = (char *)path;
+		if (flag != NULL)
+			argv[argc++] = (char *)flag;
+		argv[argc++] = (char *)device;
+		argv[argc] = NULL;
 		execve(path, argv, envp);
 		_exit(127);
 	}
 	close(pipefd[1]);
 	for (;;) {
-		struct pollfd pfd;
-		int pr;
+		struct pollfd pfd = { pipefd[0], POLLIN, 0 };
+		int pr = poll(&pfd, 1, TOOL_TIMEOUT_MS);
 		ssize_t n;
 
-		pfd.fd = pipefd[0];
-		pfd.events = POLLIN;
-		pr = poll(&pfd, 1, TOOL_TIMEOUT_MS);
 		if (pr <= 0) {
 			timed_out = pr == 0;
 			break;
@@ -150,70 +212,21 @@ run_tool(const char *path, const char *flag, const char *device, char *out,
 	return 0;
 }
 
-
 /*
- * Wypisuje tozsamosc nosnika (K-02) liczoną z surowych sektorow.
- * Pomocnik ma tylko odczyt; hash nie ujawnia zawartosci, jedynie
- * wiaze plan z konkretnym nosnikiem. Stary pomocnik nie zna tego
- * pola, klient przechodzi wtedy na tozsamosc modelowa.
+ * Wypisuje tożsamość nośnika (K-02) liczoną z surowych sektorów.
+ * Geometria pochodzi z tekstu disklabel (bez ioctl DIOCGDINFO pod pledge).
  */
-
 static void
-print_identity(const char *device, const char *label_text)
+print_identity(int fd, uint32_t ss, uint64_t total)
 {
-	char path[64];
-	char id[PM_IDENTITY_LEN];
-	char err[128] = "";
-	struct stat st;
-	uint32_t ss = 0;
-	uint64_t total = 0;
-	int fd;
+	char id[PM_IDENTITY_LEN], err[128] = "";
 
-	/*
-	 * Geometria pochodzi z tekstu disklabel, ktory pomocnik juz posiada.
-	 * Nie uzywamy taska ioctl: backend dziala pod pledge i DIOCGDINFO
-	 * nie jest dozwolonym ioctl (SIGABRT). Sama tozsamosc jest liczona
-	 * z surowych sektorow otwartego deskryptora.
-	 */
-	if (pm_identity_label_geometry(label_text, &ss, &total) != 0)
+	if (fd < 0 || ss == 0 || total > UINT64_MAX / ss)
 		return;
-	if (total > UINT64_MAX / ss)
-		return;
-	snprintf(path, sizeof path, "/dev/r%sc", device);
-	fd = open(path, O_RDONLY);
-	if (fd < 0)
-		return;
-	if (fstat(fd, &st) != 0 || !S_ISCHR(st.st_mode)) {
-		close(fd);
-		return;
-	}
 	if (pm_identity_medium_fd(fd, total * ss, ss, id, sizeof id, err,
-	    sizeof err) != 0) {
-		close(fd);
+	    sizeof err) != 0)
 		return;
-	}
-	close(fd);
-	printf("identity=%s\n", id);
-	printf("identity_source=%s\n", PM_IDENTITY_SRC_RAW);
-}
-
-
-static uint16_t
-le_u16(const unsigned char *p)
-{
-	return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
-}
-
-static uint32_t
-ext_u32(const unsigned char *p)
-{
-	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-
-static uint64_t
-le_u64(const unsigned char *p)
-{
-	return (uint64_t)ext_u32(p) | ((uint64_t)ext_u32(p + 4) << 32);
+	printf("identity=%s\nidentity_source=%s\n", id, PM_IDENTITY_SRC_RAW);
 }
 
 static int
@@ -221,174 +234,190 @@ probe_read_aligned(int fd, uint32_t ss, uint64_t start_bytes,
     uint64_t size_bytes, uint64_t rel_off, unsigned char *buf, size_t len)
 {
 	unsigned char tmp[8192];
-	uint64_t abs_off, aligned_off, delta, end_off, aligned_len;
+	uint64_t abs_off, aligned_off, delta, aligned_len;
 	uint32_t unit;
-	ssize_t n;
 
 	if (len == 0 || rel_off > size_bytes || len > size_bytes - rel_off)
 		return -1;
-	unit = (ss >= 512 && ss <= 4096 && (ss & (ss - 1)) == 0) ? ss : 512U;
+	unit = (ss >= 512 && ss <= 4096 && is_pow2(ss)) ? ss : 512U;
 	if (start_bytes > (uint64_t)INT64_MAX - rel_off)
 		return -1;
 	abs_off = start_bytes + rel_off;
 	aligned_off = abs_off - (abs_off % unit);
 	delta = abs_off - aligned_off;
-	if (delta > (uint64_t)sizeof tmp || len > (uint64_t)sizeof tmp - delta)
+	if (delta > sizeof tmp || len > sizeof tmp - delta)
 		return -1;
-	end_off = delta + len;
-	aligned_len = ((end_off + unit - 1) / unit) * unit;
-	if (aligned_len > (uint64_t)sizeof tmp)
+	aligned_len = ((delta + len + unit - 1) / unit) * unit;
+	if (aligned_len > sizeof tmp ||
+	    aligned_off > (uint64_t)INT64_MAX - aligned_len)
 		return -1;
-	if (aligned_off > (uint64_t)INT64_MAX - aligned_len)
-		return -1;
-	n = pread(fd, tmp, (size_t)aligned_len, (off_t)aligned_off);
-	if (n != (ssize_t)aligned_len)
+	if (pread(fd, tmp, (size_t)aligned_len, (off_t)aligned_off) !=
+	    (ssize_t)aligned_len)
 		return -1;
 	memcpy(buf, tmp + delta, len);
 	return 0;
 }
 
-static const char *
-probe_part_fs(int fd, uint32_t ss, uint64_t start_bytes, uint64_t size_bytes)
+static int
+probe_ext_sb(const unsigned char *sb, const char **fs_out, int *ready_out)
 {
-	unsigned char sb[512], boot[512], meta_sb[512];
-	unsigned char iso[8];
-	int boot_ok = 0, meta_ok;
+	uint32_t compat, incompat, rocompat;
 
-	if (probe_read_aligned(fd, ss, start_bytes, size_bytes, 0,
-	    sb, sizeof sb) == 0) {
-		memcpy(boot, sb, sizeof boot);
-		boot_ok = 1;
-		if (memcmp(sb + 3, "EXFAT   ", 8) == 0 &&
-		    le_u16(sb + 510) == 0xaa55 && sb[108] >= 9 &&
-		    sb[108] <= 12 && ext_u32(sb + 92) > 0)
-			return "exFAT";
-		if (le_u16(sb + 510) == 0xAA55U &&
-		    memcmp(sb + 3, "NTFS    ", 8) == 0) {
-			uint16_t bps = le_u16(sb + 11);
-			uint8_t spc = sb[13];
-			uint64_t tsec = le_u64(sb + 40);
-
-			if (bps >= 512 && bps <= 4096 && (bps & (bps - 1)) == 0 &&
-			    spc != 0 && spc <= 128 && (spc & (spc - 1)) == 0 &&
-			    tsec > 0 && tsec <= size_bytes / bps)
-				return "NTFS";
-		}
-		if (le_u16(sb + 510) == 0xAA55U &&
-		    (memcmp(sb + 54, "FAT", 3) == 0 ||
-		    memcmp(sb + 82, "FAT", 3) == 0)) {
-			uint16_t bps = le_u16(sb + 11);
-			uint8_t spc = sb[13];
-			uint32_t tsec = le_u16(sb + 19);
-
-			if (tsec == 0)
-				tsec = ext_u32(sb + 32);
-			if (bps >= 512 && bps <= 4096 && (bps & (bps - 1)) == 0 &&
-			    spc != 0 && spc <= 128 && (spc & (spc - 1)) == 0 &&
-			    sb[16] >= 1 && tsec > 0) {
-				uint32_t fatsz = le_u16(sb + 22);
-				uint32_t rsvd = le_u16(sb + 14);
-				uint32_t root = ((uint32_t)le_u16(sb + 17) * 32U + bps - 1U) / bps;
-				uint32_t meta;
-
-				if (fatsz == 0)
-					fatsz = ext_u32(sb + 36);
-				meta = rsvd + (uint32_t)sb[16] * fatsz + root;
-				if (fatsz > 0 && tsec > meta) {
-					uint32_t cl = (tsec - meta) / spc;
-					if (cl < 4085U)
-						return "FAT12";
-					if (cl < 65525U)
-						return "FAT16";
-					return "FAT32";
-				}
-				return "FAT";
-			}
-		}
-	}
-	if (probe_read_aligned(fd, ss, start_bytes, size_bytes,
-	    8192ULL + 1372ULL, sb, 4) == 0) {
-		uint32_t m = ext_u32(sb);
-
-		if (m == 0x00011954U || m == 0x19540119U)
-			return "ffs";
-	}
-	if (probe_read_aligned(fd, ss, start_bytes, size_bytes,
-	    65536ULL + 1372ULL, sb, 4) == 0) {
-		uint32_t m = ext_u32(sb);
-
-		if (m == 0x00011954U || m == 0x19540119U)
-			return "ffs";
-	}
-	if (probe_read_aligned(fd, ss, start_bytes, size_bytes,
-	    16ULL * 2048ULL + 1ULL, iso, 5) == 0 &&
-	    memcmp(iso, "CD001", 5) == 0)
-		return "cd9660";
-	meta_ok = probe_read_aligned(fd, ss, start_bytes, size_bytes,
-	    1024ULL, sb, sizeof sb) == 0;
-	if (meta_ok) memcpy(meta_sb, sb, sizeof meta_sb);
-	if (meta_ok && le_u16(sb + 56) == 0xef53U) {
-		uint32_t compat = ext_u32(sb + 92);
-		uint32_t incompat = ext_u32(sb + 96);
-		uint32_t rocompat = ext_u32(sb + 100);
-
+	if (le_u16(sb + 56) != 0xef53U)
+		return 0;
+	compat = le_u32(sb + 92);
+	incompat = le_u32(sb + 96);
+	rocompat = le_u32(sb + 100);
+	if (fs_out != NULL) {
 		if ((incompat & (0x40U | 0x80U | 0x200U | 0x400U)) != 0 ||
 		    (rocompat & 0x400U) != 0)
-			return "ext4";
-		if ((compat & 0x4U) != 0)
-			return "ext3";
-		return "ext2";
+			*fs_out = "ext4";
+		else if ((compat & 0x4U) != 0)
+			*fs_out = "ext3";
+		else
+			*fs_out = "ext2";
 	}
-	if (boot_ok) memcpy(sb, boot, sizeof sb);
-	if (boot_ok || probe_read_aligned(fd, ss, start_bytes, size_bytes, 0,
-	    sb, sizeof sb) == 0) {
-		if (memcmp(sb, "XFSB", 4) == 0) {
-			uint32_t bs = ((uint32_t)sb[4] << 24) |
-			    ((uint32_t)sb[5] << 16) |
-			    ((uint32_t)sb[6] << 8) | sb[7];
+	if (ready_out != NULL) {
+		*ready_out = le_u32(sb + 24) == 2 &&
+		    (incompat & (0x4U | 0x8U | 0x10U | 0x10000U)) == 0 &&
+		    le_u32(sb + 0xe4) == 0 && (rocompat & 0x200U) == 0;
+	}
+	return 1;
+}
 
-			if (bs >= 512 && bs <= 65536 && (bs & (bs - 1)) == 0)
+static const char *
+probe_boot_fs(const unsigned char *boot, uint64_t size_bytes)
+{
+	uint16_t bps;
+	uint8_t spc;
+
+	if (le_u16(boot + 510) != 0xAA55U)
+		return NULL;
+	if (memcmp(boot + 3, "EXFAT   ", 8) == 0 &&
+	    boot[108] >= 9 && boot[108] <= 12 && le_u32(boot + 92) > 0)
+		return "exFAT";
+	bps = le_u16(boot + 11);
+	spc = boot[13];
+	if (bps < 512 || bps > 4096 || !is_pow2(bps) ||
+	    spc == 0 || spc > 128 || !is_pow2(spc))
+		return NULL;
+	if (memcmp(boot + 3, "NTFS    ", 8) == 0) {
+		uint64_t tsec = le_u64(boot + 40);
+
+		if (tsec > 0 && tsec <= size_bytes / bps)
+			return "NTFS";
+	}
+	if ((memcmp(boot + 54, "FAT", 3) == 0 ||
+	    memcmp(boot + 82, "FAT", 3) == 0) && boot[16] >= 1) {
+		uint32_t tsec = le_u16(boot + 19);
+		uint32_t fatsz = le_u16(boot + 22);
+		uint32_t rsvd = le_u16(boot + 14);
+		uint32_t root = ((uint32_t)le_u16(boot + 17) * 32U +
+		    bps - 1U) / bps;
+		uint32_t meta;
+
+		if (tsec == 0)
+			tsec = le_u32(boot + 32);
+		if (tsec == 0)
+			return NULL;
+		if (fatsz == 0)
+			fatsz = le_u32(boot + 36);
+		meta = rsvd + (uint32_t)boot[16] * fatsz + root;
+		if (fatsz > 0 && tsec > meta) {
+			uint32_t cl = (tsec - meta) / spc;
+
+			return cl < 4085U ? "FAT12" :
+			    cl < 65525U ? "FAT16" : "FAT32";
+		}
+		return "FAT";
+	}
+	return NULL;
+}
+
+static const char *
+probe_part_fs(int fd, uint32_t ss, uint64_t start_bytes, uint64_t size_bytes,
+    struct ext_cache *ec)
+{
+	static const uint64_t ffs_offs[] = { 8192ULL, 65536ULL };
+	unsigned char boot[512], meta[1024], sig[16];
+	const char *fs;
+	size_t i, meta_len;
+	int boot_ok, meta_ok;
+
+	boot_ok = probe_read_aligned(fd, ss, start_bytes, size_bytes, 0,
+	    boot, sizeof boot) == 0;
+	if (boot_ok && (fs = probe_boot_fs(boot, size_bytes)) != NULL)
+		return fs;
+
+	for (i = 0; i < sizeof ffs_offs / sizeof ffs_offs[0]; i++) {
+		if (probe_read_aligned(fd, ss, start_bytes, size_bytes,
+		    ffs_offs[i] + 1372ULL, sig, 4) == 0) {
+			uint32_t m = le_u32(sig);
+
+			if (m == 0x00011954U || m == 0x19540119U)
+				return "ffs";
+		}
+	}
+
+	if (probe_read_aligned(fd, ss, start_bytes, size_bytes,
+	    16ULL * 2048ULL + 1ULL, sig, 5) == 0 &&
+	    memcmp(sig, "CD001", 5) == 0)
+		return "cd9660";
+
+	meta_len = size_bytes >= 2048ULL ? sizeof meta : 512U;
+	meta_ok = probe_read_aligned(fd, ss, start_bytes, size_bytes,
+	    1024ULL, meta, meta_len) == 0;
+	if (meta_ok && meta_len == sizeof meta && ec != NULL) {
+		ec->probed = 1;
+		probe_ext_sb(meta, &ec->fs, &ec->ready);
+	}
+	if (meta_ok && probe_ext_sb(meta, &fs, NULL))
+		return fs;
+
+	if (boot_ok) {
+		if (memcmp(boot, "XFSB", 4) == 0) {
+			uint32_t bs = ((uint32_t)boot[4] << 24) |
+			    ((uint32_t)boot[5] << 16) |
+			    ((uint32_t)boot[6] << 8) | boot[7];
+
+			if (bs >= 512 && bs <= 65536 && is_pow2(bs))
 				return "xfs";
-		} else if (memcmp(sb + 32, "NXSB", 4) == 0) {
-			uint32_t bs = ext_u32(sb + 36);
+		} else if (memcmp(boot + 32, "NXSB", 4) == 0) {
+			uint32_t bs = le_u32(boot + 36);
 
-			if (bs >= 4096 && bs <= 65536 && (bs & (bs - 1)) == 0)
+			if (bs >= 4096 && bs <= 65536 && is_pow2(bs))
 				return "apfs";
 		}
 	}
-	if (meta_ok) memcpy(sb, meta_sb, sizeof sb);
-	if ((meta_ok || probe_read_aligned(fd, ss, start_bytes, size_bytes,
-	    1024ULL, sb, 4) == 0) &&
-	    sb[0] == 'H' && sb[1] == '+' && sb[2] == 0 && sb[3] == 4)
-		return "hfsplus";
-	if (meta_ok || probe_read_aligned(fd, ss, start_bytes, size_bytes,
-	    1024, sb, sizeof sb) == 0) {
-		if (!memcmp(sb, "BD", 2) && sb[36] <= 27)
+
+	if (meta_ok) {
+		if (meta[0] == 'H' && meta[1] == '+' &&
+		    meta[2] == 0 && meta[3] == 4)
+			return "hfsplus";
+		if (memcmp(meta, "BD", 2) == 0 && meta[36] <= 27)
 			return "hfs";
-		if (ext_u32(sb) == 0xf2f52010 && ext_u32(sb + 16) == 12)
+		if (le_u32(meta) == 0xf2f52010U && le_u32(meta + 16) == 12)
 			return "f2fs";
-		if (ext_u32(sb) == 2 && le_u16(sb + 6) == 0x3434)
+		if (le_u32(meta) == 2 && le_u16(meta + 6) == 0x3434U)
 			return "nilfs2";
-		if (ext_u32(sb) == 1 && ext_u32(sb + 4) &&
-		    !probe_read_aligned(fd, ss, start_bytes, size_bytes, 4086, sb, 10) &&
-		    !memcmp(sb, "SWAPSPACE2", 10))
+		if (le_u32(meta) == 1 && le_u32(meta + 4) != 0 &&
+		    probe_read_aligned(fd, ss, start_bytes, size_bytes,
+		    4086ULL, sig, 10) == 0 &&
+		    memcmp(sig, "SWAPSPACE2", 10) == 0)
 			return "linux-swap";
 	}
-	if (!probe_read_aligned(fd, ss, start_bytes, size_bytes,
-	    32769 + (ss == 4096 ? 4096 : 2048), sb, 5) &&
-	    (!memcmp(sb, "NSR02", 5) || !memcmp(sb, "NSR03", 5)))
-		return "udf";
+
 	if (probe_read_aligned(fd, ss, start_bytes, size_bytes,
-	    0x10040ULL, sb, 8) == 0 &&
-	    memcmp(sb, "_BHRfS_M", 8) == 0)
+	    32769ULL + (ss == 4096 ? 4096ULL : 2048ULL), sig, 5) == 0 &&
+	    (memcmp(sig, "NSR02", 5) == 0 || memcmp(sig, "NSR03", 5) == 0))
+		return "udf";
+
+	if (probe_read_aligned(fd, ss, start_bytes, size_bytes,
+	    0x10040ULL, sig, 8) == 0 && memcmp(sig, "_BHRfS_M", 8) == 0)
 		return "btrfs";
+
 	return "none";
 }
-
-struct probe_range {
-	uint64_t start;
-	uint64_t size;
-};
 
 static void
 add_probe_range(struct probe_range *ranges, size_t *count, size_t max,
@@ -396,7 +425,8 @@ add_probe_range(struct probe_range *ranges, size_t *count, size_t max,
 {
 	size_t i;
 
-	if (size == 0 || start > total || size > total - start || *count >= max)
+	if (size == 0 || start > total || size > total - start ||
+	    *count >= max)
 		return;
 	for (i = 0; i < *count; i++) {
 		if (ranges[i].start == start && ranges[i].size == size)
@@ -407,147 +437,214 @@ add_probe_range(struct probe_range *ranges, size_t *count, size_t max,
 	(*count)++;
 }
 
+static const char *
+next_line(const char *p, char *buf, size_t bufsz)
+{
+	const char *nl;
+	size_t len;
+
+	if (p == NULL || *p == '\0')
+		return NULL;
+	nl = strchr(p, '\n');
+	len = nl != NULL ? (size_t)(nl - p) : strlen(p);
+	if (len >= bufsz)
+		len = bufsz - 1;
+	memcpy(buf, p, len);
+	buf[len] = '\0';
+	return nl != NULL ? nl + 1 : p + strlen(p);
+}
+
 static size_t
 collect_probe_ranges(const char *label, const char *fdisk_out,
     const struct probe_range *ebr, size_t ebr_count, uint64_t total,
     struct probe_range *ranges, size_t max)
 {
-	char *copy, *line, *next;
+	char line[512];
+	const char *p;
 	size_t count = 0, i;
 
-	if (label != NULL && (copy = strdup(label)) != NULL) {
-		next = copy;
-		while ((line = strsep(&next, "\n")) != NULL) {
-			char letter, type[32];
-			unsigned long long size, start;
+	for (p = label; (p = next_line(p, line, sizeof line)) != NULL; ) {
+		char letter, type[32];
+		unsigned long long size, start;
 
-			if (sscanf(line, " %c: %llu %llu %31s", &letter, &size, &start,
-			    type) != 4 || letter < 'a' || letter > 'p' || letter == 'c')
-				continue;
-			add_probe_range(ranges, &count, max, start, size, total);
-		}
-		free(copy);
+		if (sscanf(line, " %c: %llu %llu %31s", &letter, &size,
+		    &start, type) == 4 &&
+		    letter >= 'a' && letter <= 'p' && letter != 'c')
+			add_probe_range(ranges, &count, max, start, size,
+			    total);
 	}
-	if (fdisk_out != NULL && (copy = strdup(fdisk_out)) != NULL) {
-		next = copy;
-		while ((line = strsep(&next, "\n")) != NULL) {
-			const char *br = strchr(line, '[');
-			unsigned long long start, size;
+	for (p = fdisk_out; (p = next_line(p, line, sizeof line)) != NULL; ) {
+		const char *br = strchr(line, '[');
+		unsigned long long start, size;
 
-			if (br == NULL || strstr(line, ": Free") != NULL)
-				continue;
-			if (sscanf(br, "[ %llu: %llu ]", &start, &size) == 2)
-				add_probe_range(ranges, &count, max, start, size, total);
-		}
-		free(copy);
+		if (br != NULL && strstr(line, ": Free") == NULL &&
+		    sscanf(br, "[ %llu: %llu ]", &start, &size) == 2)
+			add_probe_range(ranges, &count, max, start, size,
+			    total);
 	}
 	for (i = 0; i < ebr_count; i++)
-		add_probe_range(ranges, &count, max, ebr[i].start, ebr[i].size, total);
+		add_probe_range(ranges, &count, max, ebr[i].start,
+		    ebr[i].size, total);
 	return count;
 }
 
 static void
-print_fs_probes(const char *device, const char *label,
-    const struct probe_range *ranges, size_t count)
+scan_ebr_chain(int fd, int slot, uint64_t ext_start, uint64_t ext_end,
+    int *log_idx, struct probe_range *ebr_ranges, size_t *ebr_count,
+    size_t max_ebr)
 {
-	char path[64];
-	uint32_t ss = 0;
-	uint64_t total = 0;
-	int fd;
-	struct stat st;
+	unsigned char ebr[512];
+	uint64_t ebr_lba = ext_start;
+	int step;
+
+	for (step = 0; step < 60; step++) {
+		const unsigned char *e0 = ebr + 446, *e1 = ebr + 446 + 16;
+		uint32_t rs, cnt, nrel;
+		uint64_t as, nlba;
+
+		if (pread(fd, ebr, sizeof ebr, (off_t)(ebr_lba * 512ULL)) !=
+		    (ssize_t)sizeof ebr || le_u16(ebr + 510) != 0xAA55U)
+			break;
+		if (e0[4] != 0 && !is_mbr_extended(e0[4])) {
+			rs = le_u32(e0 + 8);
+			cnt = le_u32(e0 + 12);
+			as = ebr_lba + rs;
+			if (rs > 0 && cnt > 0 && as + cnt <= ext_end) {
+				printf("%d %d %u %llu %llu\n", slot,
+				    (*log_idx)++, (unsigned int)e0[4],
+				    (unsigned long long)as,
+				    (unsigned long long)cnt);
+				if (*ebr_count < max_ebr) {
+					ebr_ranges[*ebr_count].start = as;
+					ebr_ranges[*ebr_count].size = cnt;
+					(*ebr_count)++;
+				}
+			}
+		}
+		if (!is_mbr_extended(e1[4]))
+			break;
+		nrel = le_u32(e1 + 8);
+		nlba = ext_start + nrel;
+		if (nrel == 0 || nlba <= ebr_lba || nlba >= ext_end)
+			break;
+		ebr_lba = nlba;
+	}
+}
+
+static size_t
+print_ebr(int fd, uint32_t ss, uint64_t total, struct probe_range *ebr_ranges,
+    size_t max_ebr)
+{
+	unsigned char mbr[512];
+	size_t ebr_count = 0;
+	int slot, log_idx = 4;
+
+	printf("@@EBR@@\n");
+	if (fd < 0 || ss != 512 ||
+	    pread(fd, mbr, sizeof mbr, 0) != (ssize_t)sizeof mbr ||
+	    le_u16(mbr + 510) != 0xAA55U)
+		return 0;
+
+	for (slot = 0; slot < 4; slot++) {
+		const unsigned char *me = mbr + 446 + slot * 16;
+		uint64_t ext_start = le_u32(me + 8);
+		uint64_t ext_size = le_u32(me + 12);
+
+		if (!is_mbr_extended(me[4]) || ext_size == 0 ||
+		    ext_start + ext_size > total)
+			continue;
+		scan_ebr_chain(fd, slot, ext_start, ext_start + ext_size,
+		    &log_idx, ebr_ranges, &ebr_count, max_ebr);
+	}
+	return ebr_count;
+}
+
+static void
+print_fs_probes(int fd, uint32_t ss, uint64_t total,
+    const struct probe_range *ranges, size_t count, struct ext_cache *cache)
+{
 	size_t i;
 
 	printf("@@FS@@\n");
-	if (pm_identity_label_geometry(label, &ss, &total) != 0 || ss == 0 ||
-	    total > INT64_MAX / ss)
+	if (fd < 0 || ss == 0 || total > (uint64_t)INT64_MAX / ss)
 		return;
-	snprintf(path, sizeof path, "/dev/r%sc", device);
-	fd = open(path, O_RDONLY);
-	if (fd < 0)
-		return;
-	if (fstat(fd, &st) != 0 || !S_ISCHR(st.st_mode)) {
-		close(fd);
-		return;
-	}
 	for (i = 0; i < count; i++) {
-		uint64_t start = ranges[i].start, size = ranges[i].size;
-		const char *fs = probe_part_fs(fd, ss, start * ss, size * ss);
+		uint64_t start = ranges[i].start * ss;
+		uint64_t size = ranges[i].size * ss;
+		const char *fs = probe_part_fs(fd, ss, start, size, &cache[i]);
 
 		if (strcmp(fs, "ffs") == 0) {
 			PmPartition p = {0};
-			p.start = start * ss; p.size = size * ss;
+			int v;
+
+			p.start = start;
+			p.size = size;
 			p.sector_size = ss;
-			int v = pm_ffs_version_fd(fd, &p);
+			v = pm_ffs_version_fd(fd, &p);
 			printf("%llu %llu %s %llu %llu\n",
-			    (unsigned long long)(start * ss),
-			    (unsigned long long)(size * ss),
+			    (unsigned long long)start,
+			    (unsigned long long)size,
 			    v == 1 ? "ffs1" : v == 2 ? "ffs2" : "ffs",
 			    (unsigned long long)p.ffs_size_bytes,
 			    (unsigned long long)p.ffs_group_bytes);
 		} else {
-			printf("%llu %llu %s\n",
-			    (unsigned long long)(start * ss),
-			    (unsigned long long)(size * ss), fs);
+			printf("%llu %llu %s\n", (unsigned long long)start,
+			    (unsigned long long)size, fs);
 		}
 	}
-	close(fd);
 }
 
 static void
-print_ext_probes(const char *device, const char *label,
-    const struct probe_range *ranges, size_t count)
+print_ext_probes(int fd, uint32_t ss, uint64_t total,
+    const struct probe_range *ranges, size_t count,
+    const struct ext_cache *cache)
 {
-	char path[64];
 	unsigned char sb[1024];
-	uint32_t ss = 0;
-	uint64_t total = 0;
-	int fd;
-	struct stat st;
 	size_t i;
 
 	printf("@@EXT@@\n");
-	if (pm_identity_label_geometry(label, &ss, &total) != 0 || ss == 0 ||
-	    total > INT64_MAX / ss) return;
-	snprintf(path, sizeof path, "/dev/r%sc", device);
-	fd = open(path, O_RDONLY);
-	if (fd < 0) return;
-	if (fstat(fd, &st) != 0 || !S_ISCHR(st.st_mode)) { close(fd); return; }
+	if (fd < 0 || ss == 0 || total > (uint64_t)INT64_MAX / ss)
+		return;
 	for (i = 0; i < count; i++) {
-		uint64_t start = ranges[i].start, size = ranges[i].size;
-		uint32_t compat, incompat, rocompat;
-		const char *fs;
-		int ready;
+		uint64_t start = ranges[i].start * ss;
+		uint64_t size = ranges[i].size * ss;
+		const char *fs = NULL;
+		int ready = 0;
 
-		if (size < (2048U + ss - 1) / ss)
+		if (ranges[i].size < (2048U + ss - 1) / ss)
 			continue;
-		if (probe_read_aligned(fd, ss, start * ss, size * ss, 1024ULL,
-		    sb, sizeof sb) != 0 ||
-		    sb[56] != 0x53 || sb[57] != 0xef)
+		if (cache[i].probed) {
+			if (cache[i].fs == NULL)
+				continue;
+			fs = cache[i].fs;
+			ready = cache[i].ready;
+		} else if (probe_read_aligned(fd, ss, start, size, 1024ULL,
+		    sb, sizeof sb) != 0 || !probe_ext_sb(sb, &fs, &ready)) {
 			continue;
-		compat = ext_u32(sb + 92); incompat = ext_u32(sb + 96); rocompat = ext_u32(sb + 100);
-		fs = ((incompat & (0x40 | 0x80 | 0x200 | 0x400)) || (rocompat & 0x400)) ?
-		    "ext4" : (compat & 4) ? "ext3" : "ext2";
-		ready = ext_u32(sb + 24) == 2 && (incompat & (0x4 | 0x8 | 0x10 | 0x10000)) == 0 &&
-		    ext_u32(sb + 0xe4) == 0 && (rocompat & 0x200) == 0;
-		printf("%llu %llu %s %d\n", (unsigned long long)(start * ss),
-		    (unsigned long long)(size * ss), fs, ready);
+		}
+		printf("%llu %llu %s %d\n", (unsigned long long)start,
+		    (unsigned long long)size, fs, ready);
 	}
-	close(fd);
 }
 
 static int
 do_read(const char *device)
 {
+	struct probe_range ebr_ranges[MAX_EBR_RANGES];
+	struct probe_range all_ranges[MAX_PROBE_RANGES];
+	struct ext_cache ext_cache[MAX_PROBE_RANGES];
 	char *dl, *fd_out;
-	int dl_status = -1, fd_status = -1;
-	int rc = 0;
+	uint32_t ss = 0;
+	uint64_t total = 0;
+	size_t ebr_count, range_count = 0;
+	int dl_status = -1, fd_status = -1, fd = -1, rc = 0;
 
 	if (!valid_device(device)) {
 		fprintf(stderr, "Nieprawidłowa nazwa urządzenia\n");
 		return 2;
 	}
-	dl = calloc(1, OUT_SIZE);
-	fd_out = calloc(1, OUT_SIZE);
+	dl = malloc(OUT_SIZE);
+	fd_out = malloc(OUT_SIZE);
 	if (dl == NULL || fd_out == NULL) {
 		free(dl);
 		free(fd_out);
@@ -561,90 +658,26 @@ do_read(const char *device)
 	    &fd_status) != 0)
 		fd_status = -1;
 
-	printf("PM_PRIV_HELPER 1\n");
-	printf("device=%s\n", device);
-	printf("read_only=1\n");
-	printf("disklabel_status=%d\n", dl_status);
-	printf("fdisk_status=%d\n", fd_status);
-	print_identity(device, dl);
-	printf("@@DISKLABEL@@\n%s\n", dl);
-	printf("@@FDISK@@\n%s\n", fd_out);
-	struct probe_range ebr_ranges[64], all_ranges[256];
-	size_t ebr_count = 0, range_count = 0;
-	uint32_t pss = 0;
-	uint64_t ptotal = 0;
-	{
-		char epath[64];
-		unsigned char mbr[512], ebr[512];
-		uint32_t ss = 0;
-		uint64_t total = 0;
-		int efd;
-		struct stat est;
+	if (pm_identity_label_geometry(dl, &ss, &total) == 0 && ss != 0)
+		fd = open_raw_device(device, NULL);
 
-		printf("@@EBR@@\n");
-		if (pm_identity_label_geometry(dl, &ss, &total) == 0 && ss == 512 &&
-		    snprintf(epath, sizeof epath, "/dev/r%sc", device) < (int)sizeof epath &&
-		    (efd = open(epath, O_RDONLY)) >= 0) {
-			if (fstat(efd, &est) == 0 && S_ISCHR(est.st_mode) &&
-			    pread(efd, mbr, sizeof mbr, 0) == (ssize_t)sizeof mbr &&
-			    le_u16(mbr + 510) == 0xAA55U) {
-				int slot, log_idx = 4;
-				for (slot = 0; slot < 4; slot++) {
-					const unsigned char *me = mbr + 446 + slot * 16;
-					uint64_t ext_start, ext_size, ext_end, ebr_lba;
-					int step;
-					if (me[4] != 0x05 && me[4] != 0x0f && me[4] != 0x85)
-						continue;
-					ext_start = ext_u32(me + 8);
-					ext_size = ext_u32(me + 12);
-					ext_end = ext_start + ext_size;
-					if (ext_size == 0 || ext_end > total)
-						continue;
-					ebr_lba = ext_start;
-					for (step = 0; step < 60; step++) {
-						const unsigned char *e0, *e1;
-						uint32_t rs, cnt, nrel;
-						uint64_t as, nlba;
-						if (pread(efd, ebr, sizeof ebr, (off_t)(ebr_lba * 512ULL)) != (ssize_t)sizeof ebr ||
-						    le_u16(ebr + 510) != 0xAA55U)
-							break;
-						e0 = ebr + 446;
-						e1 = ebr + 446 + 16;
-						if (e0[4] != 0 && e0[4] != 0x05 && e0[4] != 0x0f && e0[4] != 0x85) {
-							rs = ext_u32(e0 + 8);
-							cnt = ext_u32(e0 + 12);
-							as = ebr_lba + rs;
-							if (rs > 0 && cnt > 0 && as + cnt <= ext_end) {
-								printf("%d %d %u %llu %llu\n", slot, log_idx++,
-								    (unsigned int)e0[4],
-								    (unsigned long long)as,
-								    (unsigned long long)cnt);
-								if (ebr_count < 64) {
-									ebr_ranges[ebr_count].start = as;
-									ebr_ranges[ebr_count].size = cnt;
-									ebr_count++;
-								}
-							}
-						}
-						if (e1[4] != 0x05 && e1[4] != 0x0f && e1[4] != 0x85)
-							break;
-						nrel = ext_u32(e1 + 8);
-						nlba = ext_start + nrel;
-						if (nrel == 0 || nlba <= ebr_lba || nlba >= ext_end)
-							break;
-						ebr_lba = nlba;
-					}
-				}
-			}
-			close(efd);
-		}
-	}
-	if (pm_identity_label_geometry(dl, &pss, &ptotal) == 0 && pss != 0)
-		range_count = collect_probe_ranges(dl, fd_out, ebr_ranges, ebr_count,
-		    ptotal, all_ranges, sizeof all_ranges / sizeof all_ranges[0]);
-	print_fs_probes(device, dl, all_ranges, range_count);
-	print_ext_probes(device, dl, all_ranges, range_count);
+	printf("PM_PRIV_HELPER 1\ndevice=%s\nread_only=1\n"
+	    "disklabel_status=%d\nfdisk_status=%d\n",
+	    device, dl_status, fd_status);
+	print_identity(fd, ss, total);
+	printf("@@DISKLABEL@@\n%s\n@@FDISK@@\n%s\n", dl, fd_out);
+
+	ebr_count = print_ebr(fd, ss, total, ebr_ranges, MAX_EBR_RANGES);
+	if (ss != 0)
+		range_count = collect_probe_ranges(dl, fd_out, ebr_ranges,
+		    ebr_count, total, all_ranges, MAX_PROBE_RANGES);
+	memset(ext_cache, 0, range_count * sizeof ext_cache[0]);
+	print_fs_probes(fd, ss, total, all_ranges, range_count, ext_cache);
+	print_ext_probes(fd, ss, total, all_ranges, range_count, ext_cache);
 	printf("@@END@@\n");
+
+	if (fd >= 0)
+		close(fd);
 	if (dl_status != 0 && fd_status != 0)
 		rc = 3;
 	free(dl);
@@ -655,25 +688,15 @@ do_read(const char *device)
 static int
 do_check(const char *device)
 {
-	char path[64];
-	int fd;
-	struct stat st;
+	int fd, err = 0;
 
 	if (!valid_device(device)) {
 		fprintf(stderr, "Nieprawidłowa nazwa urządzenia\n");
 		return 2;
 	}
-	snprintf(path, sizeof path, "/dev/r%sc", device);
-	fd = open(path, O_RDONLY);
-	if (fd < 0) {
+	if ((fd = open_raw_device(device, &err)) < 0) {
 		printf("PM_PRIV_HELPER 1\ndevice=%s\nread_only=1\n"
-		    "device_read=no\nerrno=%d\n", device, errno);
-		return 3;
-	}
-	if (fstat(fd, &st) != 0 || !S_ISCHR(st.st_mode)) {
-		close(fd);
-		printf("PM_PRIV_HELPER 1\ndevice=%s\nread_only=1\n"
-		    "device_read=no\nerrno=%d\n", device, EINVAL);
+		    "device_read=no\nerrno=%d\n", device, err);
 		return 3;
 	}
 	close(fd);
@@ -740,12 +763,11 @@ main(int argc, char **argv)
 		return 0;
 	}
 	if (argc == 2 && strcmp(argv[1], "--capabilities") == 0) {
-		printf("PM_PRIV_HELPER 1\n");
-		printf("read_only=1\nwrite=0\nversion=0.5\n");
-		printf("uid=%ld euid=%ld gid=%ld egid=%ld\n",
+		printf("PM_PRIV_HELPER 1\nread_only=1\nwrite=0\nversion=0.5\n"
+		    "uid=%ld euid=%ld gid=%ld egid=%ld\nsetgid_active=%d\n",
 		    (long)getuid(), (long)geteuid(),
-		    (long)getgid(), (long)getegid());
-		printf("setgid_active=%d\n", getegid() != getgid());
+		    (long)getgid(), (long)getegid(),
+		    getegid() != getgid());
 		return 0;
 	}
 	if (argc == 3 && strcmp(argv[1], "--read") == 0)

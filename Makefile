@@ -364,3 +364,26 @@ gui-format-test: $(OBJ) tests/test_gui_formats.c
 
 
 build/pm_i18n.o: src/pm_i18n_catalog.h
+
+tests/test_resize_left: tests/test_resize_left.c build/pm_i18n.o build/model.o build/image.o build/ops.o build/identity.o build/ffs.o build/pm_types.o $(HEADERS)
+	$(CC) $(ALL_CFLAGS) tests/test_resize_left.c build/pm_i18n.o build/model.o build/image.o build/ops.o build/identity.o build/ffs.o build/pm_types.o -o tests/test_resize_left $(LDLIBS)
+
+resize-left-test: tests/test_resize_left
+	./tests/test_resize_left
+
+test: resize-left-test
+
+.PHONY: resize-left-test
+
+tests/test_bsd_shrink: tests/test_bsd_shrink.c build/model.o build/image.o build/ops.o build/identity.o build/ffs.o build/pm_types.o $(HEADERS)
+	$(CC) $(ALL_CFLAGS) tests/test_bsd_shrink.c build/model.o build/image.o build/ops.o build/identity.o build/ffs.o build/pm_types.o -o tests/test_bsd_shrink
+
+build/seed_bsd_ufs: tests/seed_bsd_ufs.c
+	$(CC) -O2 -std=c11 -Wall -Wextra -Werror -Ibuild/formats/FreeBSD tests/seed_bsd_ufs.c -o build/seed_bsd_ufs
+
+bsd-shrink-test: tests/test_bsd_shrink build/seed_bsd_ufs
+	./tests/test_bsd_shrink
+
+test: bsd-shrink-test
+
+.PHONY: bsd-shrink-test

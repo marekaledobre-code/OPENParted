@@ -23,8 +23,10 @@
 #include <sys/disklabel.h>
 #include <ufs/ffs/fs.h>
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <sha2.h>
 #include <limits.h>
 #include <poll.h>
 #include <pwd.h>
@@ -33,15 +35,19 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #define TOOL_OUT_SIZE (256 * 1024)
-#define TOOL_TIMEOUT_MS 1800000
+#define TOOL_READONLY_TIMEOUT_MS 1800000
+#define TOOL_HEARTBEAT_MS 5000
+#define TOOL_STALL_WARN_SEC 300
 
 /* Stan raportu dla GUI. Backend jest jednoprocesowy, więc proste pola
  * statyczne wystarczają; są resetowane na początku pm_device_apply(). */
 static int apply_partial;
 static char apply_stage[128];
+static const char *apply_partial_note;
 
 static void
 device_move_progress(PmMoveStage stage, uint64_t done, uint64_t total, void *ctx)
@@ -60,16 +66,84 @@ device_format_progress(unsigned stage, unsigned percent, void *arg)
 	fflush(stderr);
 }
 
+static uint64_t
+monotonic_ms(void)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+		return 0;
+	return (uint64_t)ts.tv_sec * 1000ULL +
+	    (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
 static int
-run_tool_cwd(char *const argv[], const char *cwd, char *out, size_t outlen,
+tool_is_readonly_argv(char *const argv[])
+{
+	const char *base;
+	size_t i;
+
+	if (argv == NULL || argv[0] == NULL)
+		return 0;
+	base = strrchr(argv[0], '/');
+	base = base != NULL ? base + 1 : argv[0];
+	if (strcmp(base, "fdisk") == 0 || strcmp(base, "disklabel") == 0)
+		return 1;
+	if (strcmp(base, "fsck_ffs") == 0) {
+		for (i = 1; argv[i] != NULL; i++) {
+			if (strcmp(argv[i], "-fn") == 0 ||
+			    strcmp(argv[i], "-n") == 0)
+				return 1;
+		}
+		return 0;
+	}
+	if (strcmp(base, "restore") == 0) {
+		for (i = 1; argv[i] != NULL; i++) {
+			if (strcmp(argv[i], "-t") == 0)
+				return 1;
+		}
+		return 0;
+	}
+	if (strcmp(base, "mount") == 0) {
+		for (i = 1; argv[i] != NULL; i++) {
+			if (strcmp(argv[i], "-r") == 0)
+				return 1;
+		}
+		return 0;
+	}
+	return 0;
+}
+
+/*
+ * Uruchomienie narzędzia z rozróżnieniem operacji odczytu i modyfikujących:
+ *   - PM_TOOL_READONLY: ograniczony czas bezczynności (SIGTERM + krótka
+ *     zwłoka przed SIGKILL); bezpieczne przerwanie operacji bez zapisu.
+ *   - PM_TOOL_MODIFYING: NIGDY nie wysyła automatycznego SIGKILL przy braku
+ *     wyjścia stdout/stderr (długi zapis / newfs / dump / restore / growfs
+ *     może być cichy przez długi czas). Zamiast tego okresowo sprawdza
+ *     waitpid(WNOHANG) i raportuje rzeczywisty upływ czasu oraz etap
+ *     (PMHEARTBEAT), bez fikcyjnego postępu procentowego.
+ */
+int
+pm_device_run_tool_ex(char *const argv[], const char *cwd, PmToolClass tclass,
+    int timeout_ms, int heartbeat_ms, char *out, size_t outlen, int keep_tail,
     int *exit_status)
 {
-	int pipefd[2], status, timed_out = 0, read_error = 0;
+	int pipefd[2], status = 0, timed_out = 0, read_error = 0, wrapped = 0;
+	int reaped = 0, hb_ms;
 	pid_t pid;
-	size_t used = 0;
+	size_t used = 0, ring_cap = outlen > 1 ? outlen - 1 : 0;
+	uint64_t start_ms, last_io_ms, last_warn_sec = 0;
+	const char *tbase;
 
-	*exit_status = -1;
-	out[0] = '\0';
+	*exit_status = -128;
+	if (outlen > 0)
+		out[0] = '\0';
+	if (argv == NULL || argv[0] == NULL)
+		return -1;
+	tbase = strrchr(argv[0], '/');
+	tbase = tbase != NULL ? tbase + 1 : argv[0];
+	hb_ms = heartbeat_ms > 0 ? heartbeat_ms : TOOL_HEARTBEAT_MS;
 	if (pipe(pipefd) != 0)
 		return -1;
 	pid = fork();
@@ -101,49 +175,184 @@ run_tool_cwd(char *const argv[], const char *cwd, char *out, size_t outlen,
 		_exit(127);
 	}
 	close(pipefd[1]);
+	start_ms = last_io_ms = monotonic_ms();
 	for (;;) {
 		struct pollfd pfd = { .fd = pipefd[0], .events = POLLIN };
 		char drain[4096];
-		char *dst = used + 1 < outlen ? out + used : drain;
-		size_t cap = used + 1 < outlen ? outlen - 1 - used : sizeof drain;
-		int pr = poll(&pfd, 1, TOOL_TIMEOUT_MS);
+		int wait_ms = hb_ms, pr;
 		ssize_t n;
 
+		if (tclass == PM_TOOL_READONLY && timeout_ms > 0) {
+			uint64_t now_ms = monotonic_ms();
+			uint64_t quiet_ms = now_ms >= last_io_ms ?
+			    now_ms - last_io_ms : 0;
+
+			if (quiet_ms >= (uint64_t)timeout_ms) {
+				timed_out = 1;
+				break;
+			}
+			if ((uint64_t)timeout_ms - quiet_ms < (uint64_t)wait_ms)
+				wait_ms = (int)((uint64_t)timeout_ms - quiet_ms);
+		}
+		pr = poll(&pfd, 1, wait_ms);
 		if (pr < 0 && errno == EINTR)
 			continue;
-		if (pr <= 0) {
-			timed_out = pr == 0;
-			read_error = pr < 0;
+		if (pr < 0) {
+			read_error = 1;
 			break;
 		}
-		n = read(pipefd[0], dst, cap);
-		if (n < 0 && errno == EINTR)
+		if (pr == 0) {
+			uint64_t now_ms = monotonic_ms();
+			uint64_t elapsed_sec = now_ms >= start_ms ?
+			    (now_ms - start_ms) / 1000ULL : 0;
+			uint64_t quiet_sec = now_ms >= last_io_ms ?
+			    (now_ms - last_io_ms) / 1000ULL : 0;
+			pid_t w = waitpid(pid, &status, WNOHANG);
+
+			if (w == pid) {
+				reaped = 1;
+				break;
+			}
+			if (tclass == PM_TOOL_READONLY) {
+				if (timeout_ms > 0 && now_ms >= last_io_ms &&
+				    now_ms - last_io_ms >= (uint64_t)timeout_ms) {
+					timed_out = 1;
+					break;
+				}
+			} else {
+				if (quiet_sec >= TOOL_STALL_WARN_SEC &&
+				    quiet_sec >= last_warn_sec + TOOL_STALL_WARN_SEC) {
+					last_warn_sec = quiet_sec;
+					fprintf(stderr,
+					    "PMHEARTBEAT %llu %s %s (brak wyjścia przez %llu s; aktywna operacja nie jest zabijana automatycznie)\n",
+					    (unsigned long long)elapsed_sec,
+					    tbase,
+					    apply_stage[0] ? apply_stage : "operacja",
+					    (unsigned long long)quiet_sec);
+				} else {
+					fprintf(stderr, "PMHEARTBEAT %llu %s %s\n",
+					    (unsigned long long)elapsed_sec,
+					    tbase,
+					    apply_stage[0] ? apply_stage : "operacja");
+				}
+				fflush(stderr);
+			}
 			continue;
-		if (n <= 0) {
-			read_error = n < 0;
-			break;
 		}
-		if (dst != drain)
-			used += (size_t)n;
+		last_io_ms = monotonic_ms();
+		last_warn_sec = 0;
+		if (keep_tail && ring_cap > 0) {
+			n = read(pipefd[0], drain, sizeof drain);
+			if (n < 0 && errno == EINTR)
+				continue;
+			if (n <= 0) {
+				read_error = n < 0;
+				break;
+			}
+			if ((size_t)n >= ring_cap) {
+				memcpy(out, drain + ((size_t)n - ring_cap), ring_cap);
+				used = 0;
+				wrapped = 1;
+			} else {
+				size_t rem = ring_cap - used;
+				if ((size_t)n <= rem) {
+					memcpy(out + used, drain, (size_t)n);
+					used += (size_t)n;
+					if (used == ring_cap) {
+						used = 0;
+						wrapped = 1;
+					}
+				} else {
+					memcpy(out + used, drain, rem);
+					memcpy(out, drain + rem, (size_t)n - rem);
+					used = (size_t)n - rem;
+					wrapped = 1;
+				}
+			}
+		} else {
+			char *dst = used + 1 < outlen ? out + used : drain;
+			size_t cap = used + 1 < outlen ? outlen - 1 - used : sizeof drain;
+
+			n = read(pipefd[0], dst, cap);
+			if (n < 0 && errno == EINTR)
+				continue;
+			if (n <= 0) {
+				read_error = n < 0;
+				break;
+			}
+			if (dst != drain)
+				used += (size_t)n;
+		}
 	}
-	out[used] = '\0';
+	if (keep_tail && wrapped && ring_cap > 0) {
+		if (used > 0) {
+			char *tmp = malloc(ring_cap);
+			if (tmp != NULL) {
+				size_t first = ring_cap - used;
+				memcpy(tmp, out + used, first);
+				memcpy(tmp + first, out, used);
+				memcpy(out, tmp, ring_cap);
+				free(tmp);
+			}
+		}
+		out[ring_cap] = '\0';
+	} else if (outlen > 0) {
+		out[used] = '\0';
+	}
 	close(pipefd[0]);
-	if (timed_out || read_error)
-		(void)kill(pid, SIGKILL);
-	while (waitpid(pid, &status, 0) < 0) {
+	if (!reaped && timed_out && tclass == PM_TOOL_READONLY) {
+		int k;
+
+		(void)kill(pid, SIGTERM);
+		for (k = 0; k < 10; k++) {
+			if (waitpid(pid, &status, WNOHANG) == pid) {
+				reaped = 1;
+				break;
+			}
+			(void)poll(NULL, 0, 50);
+		}
+		if (!reaped)
+			(void)kill(pid, SIGKILL);
+	} else if (!reaped && read_error && tclass == PM_TOOL_READONLY) {
+		(void)kill(pid, SIGTERM);
+	}
+	while (!reaped && waitpid(pid, &status, 0) < 0) {
 		if (errno != EINTR)
 			return -1;
 	}
-	if (timed_out || read_error)
+	if (timed_out) {
+		errno = ETIMEDOUT;
 		return -1;
-	*exit_status = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+	}
+	if (read_error && tclass == PM_TOOL_READONLY)
+		return -1;
+	if (WIFEXITED(status))
+		*exit_status = WEXITSTATUS(status);
+	else if (WIFSIGNALED(status))
+		*exit_status = -WTERMSIG(status);
+	else
+		*exit_status = -128;
 	return 0;
+}
+
+static int
+run_tool_cwd(char *const argv[], const char *cwd, char *out, size_t outlen,
+    int keep_tail, int *exit_status)
+{
+	PmToolClass tclass = tool_is_readonly_argv(argv) ?
+	    PM_TOOL_READONLY : PM_TOOL_MODIFYING;
+
+	return pm_device_run_tool_ex(argv, cwd, tclass,
+	    tclass == PM_TOOL_READONLY ? TOOL_READONLY_TIMEOUT_MS : 0,
+	    TOOL_HEARTBEAT_MS, out, outlen, keep_tail, exit_status);
 }
 
 static int
 run_tool(char *const argv[], char *out, size_t outlen, int *exit_status)
 {
-	return run_tool_cwd(argv, NULL, out, outlen, exit_status);
+	return pm_device_run_tool_ex(argv, NULL, PM_TOOL_READONLY,
+	    TOOL_READONLY_TIMEOUT_MS, TOOL_HEARTBEAT_MS, out, outlen, 0,
+	    exit_status);
 }
 
 static void
@@ -367,7 +576,7 @@ collect_model_mounts(PmDisk *disk, char *err, size_t errlen)
 		snprintf(err, errlen, "Brak modelu do sprawdzenia mountów");
 		return -1;
 	}
-	disk->mounts[0] = '\0';
+	pm_disk_clear_mounts(disk);
 	count = getmntinfo(&mnt, MNT_NOWAIT);
 	if (count <= 0) {
 		snprintf(err, errlen, "Nie można odczytać listy mountów: %s",
@@ -883,11 +1092,18 @@ write_result(const char *plan_path, uid_t owner, int ok, const char *message)
 	 * ustawiona przez cały zapis i sukces raportował partial=1.
 	 */
 	partial = ok ? 0 : (apply_partial ? 1 : 0);
-	dprintf(fd,
-	    "PMRESULT 1\nstatus=%s\npartial=%d\nstage=%s\nmessage=%s\n",
-	    ok ? "ok" : "error", partial,
-	    apply_stage[0] ? apply_stage : "walidacja",
-	    message != NULL ? message : "");
+	if (!ok && apply_partial_note != NULL && apply_partial_note[0] != '\0')
+		dprintf(fd,
+		    "PMRESULT 1\nstatus=error\npartial=%d\nstage=%s\nmessage=%s [%s]\n",
+		    partial,
+		    apply_stage[0] ? apply_stage : "walidacja",
+		    message != NULL ? message : "", apply_partial_note);
+	else
+		dprintf(fd,
+		    "PMRESULT 1\nstatus=%s\npartial=%d\nstage=%s\nmessage=%s\n",
+		    ok ? "ok" : "error", partial,
+		    apply_stage[0] ? apply_stage : "walidacja",
+		    message != NULL ? message : "");
 	if (fsync(fd) != 0) {
 		close(fd);
 		return -1;
@@ -1150,8 +1366,9 @@ ffs_size_path(const char *path, uint64_t limit)
 static void
 summarize_tool_output(const char *out, char *dst, size_t dstlen)
 {
-	size_t n = 0;
-	int lines = 0;
+	char clean[2048];
+	size_t n = 0, start = 0;
+	int space = 1;
 	const char *p = out;
 
 	if (dstlen == 0)
@@ -1159,39 +1376,37 @@ summarize_tool_output(const char *out, char *dst, size_t dstlen)
 	dst[0] = '\0';
 	if (out == NULL)
 		return;
-	while (*p != '\0' && lines < 3 && n + 4 < dstlen) {
-		const char *start;
-		while (*p == '\r' || *p == '\n' || *p == ' ' || *p == '\t')
-			p++;
-		if (*p == '\0')
-			break;
-		start = p;
-		if (lines > 0 && n + 3 < dstlen) {
-			dst[n++] = ' ';
-			dst[n++] = '|';
-			dst[n++] = ' ';
+	while (*p != '\0' && n + 1 < sizeof clean) {
+		unsigned char c = (unsigned char)*p++;
+		if (c == '\r' || c == '\n' || c == '\t' || c == ' ' || c < 32 || c >= 127) {
+			if (!space) {
+				clean[n++] = ' ';
+				space = 1;
+			}
+		} else {
+			clean[n++] = (char)c;
+			space = 0;
 		}
-		while (*p != '\0' && *p != '\n' && *p != '\r' && n + 1 < dstlen) {
-			unsigned char c = (unsigned char)*p++;
-			dst[n++] = (c >= 32 && c < 127) ? (char)c : ' ';
-		}
-		while (*p != '\0' && *p != '\n')
-			p++;
-		if (p > start)
-			lines++;
 	}
-	dst[n] = '\0';
+	while (n > 0 && clean[n - 1] == ' ')
+		n--;
+	if (n > dstlen - 1)
+		start = n - (dstlen - 1);
+	memcpy(dst, clean + start, n - start);
+	dst[n - start] = '\0';
 }
 
 static int
-run_tool_checked_cwd(char *const argv[], const char *cwd, char *err,
-    size_t errlen)
+run_tool_checked_out_cwd(char *const argv[], const char *cwd, char *cap_out,
+    size_t cap_len, char *err, size_t errlen)
 {
 	struct stat st;
-	char *out;
-	int status = -1;
-	char line[320];
+	char out[2048];
+	int status = -128;
+	char line[240];
 
+	if (cap_out != NULL && cap_len > 0)
+		cap_out[0] = '\0';
 	if (argv == NULL || argv[0] == NULL || lstat(argv[0], &st) != 0 ||
 	    !S_ISREG(st.st_mode) || st.st_uid != 0 ||
 	    (st.st_mode & 022) != 0) {
@@ -1200,25 +1415,47 @@ run_tool_checked_cwd(char *const argv[], const char *cwd, char *err,
 		    argv != NULL && argv[0] != NULL ? argv[0] : "(brak)");
 		return -1;
 	}
-	out = calloc(1, TOOL_OUT_SIZE);
-	if (out == NULL) {
-		snprintf(err, errlen, "Brak pamięci");
+	if (run_tool_cwd(argv, cwd, out, sizeof out, 1, &status) != 0) {
+		if (errno == ETIMEDOUT)
+			snprintf(err, errlen,
+			    "%s: przekroczyło limit czasu (operacja odczytu)",
+			    argv[0]);
+		else
+			snprintf(err, errlen, "Nie można uruchomić %s", argv[0]);
 		return -1;
 	}
-	if (run_tool_cwd(argv, cwd, out, TOOL_OUT_SIZE, &status) != 0) {
-		snprintf(err, errlen, "Nie można uruchomić %s", argv[0]);
-		free(out);
-		return -1;
-	}
+	if (cap_out != NULL && cap_len > 0)
+		strlcpy(cap_out, out, cap_len);
 	if (status != 0) {
 		summarize_tool_output(out, line, sizeof line);
-		snprintf(err, errlen, "%s: %s", argv[0],
-		    line[0] != '\0' ? line : "kod błędu");
-		free(out);
+		if (status > 0) {
+			if (line[0] != '\0')
+				snprintf(err, errlen, "%s: kod wyjścia %d: %s",
+				    argv[0], status, line);
+			else
+				snprintf(err, errlen, "%s: kod wyjścia %d",
+				    argv[0], status);
+		} else if (status > -128) {
+			if (line[0] != '\0')
+				snprintf(err, errlen, "%s: przerwane sygnałem %d: %s",
+				    argv[0], -status, line);
+			else
+				snprintf(err, errlen, "%s: przerwane sygnałem %d",
+				    argv[0], -status);
+		} else {
+			snprintf(err, errlen, "%s: %s", argv[0],
+			    line[0] != '\0' ? line : "kod błędu");
+		}
 		return -1;
 	}
-	free(out);
 	return 0;
+}
+
+static int
+run_tool_checked_cwd(char *const argv[], const char *cwd, char *err,
+    size_t errlen)
+{
+	return run_tool_checked_out_cwd(argv, cwd, NULL, 0, err, errlen);
 }
 
 static int
@@ -1491,8 +1728,10 @@ descriptor_geometry(int fd, uint64_t fallback_bytes, uint32_t fallback_ss,
 	}
 	if (pread(fd, buf, 512, 512) == 512) {
 		struct disklabel dl;
+		size_t copy = 512 < sizeof dl ? 512 : sizeof dl;
 
-		memcpy(&dl, buf, sizeof dl);
+		memset(&dl, 0, sizeof dl);
+		memcpy(&dl, buf, copy);
 		if (dl.d_magic == DISKMAGIC && dl.d_magic2 == DISKMAGIC &&
 		    dl.d_secsize >= 512 && dl.d_secsize <= 4096) {
 			total = (uint64_t)dl.d_secperunit |
@@ -1882,6 +2121,1161 @@ format_guard(void *data, char *err, size_t len)
 	return fs_mount_guard(&g->mount, err, len);
 }
 
+
+/* ------------------------------------------------------------------ */
+/* OpenBSD FFS SHRINK: trwały backup, weryfikacja SHA-256 i odzyskiwanie */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+	int active;
+	int ffs2;
+	int mounted_tmp;
+	PmFfsShrinkStage stage;
+	uint64_t before_bytes;
+	uint64_t target_bytes;
+	size_t op_idx;
+	char partpath[64];
+	char blockpath[64];
+	char work_dir[512];
+	char mntdir[560];
+	char dump_path[560];
+	char info_path[560];
+	char dump_sha[65];
+	PmFfsTree before_snap;
+} PmFfsShrinkCtx;
+
+static int
+ffs_fsync_path(const char *path, int is_dir)
+{
+	int fd, rc;
+
+	fd = open(path, O_RDONLY | (is_dir ? O_DIRECTORY : O_NOFOLLOW) |
+	    O_CLOEXEC);
+	if (fd < 0)
+		return -1;
+	rc = fsync(fd);
+	close(fd);
+	return rc;
+}
+
+static int
+ffs_sha256_file(const char *path, unsigned char digest[32], char *err,
+    size_t errlen)
+{
+	SHA2_CTX ctx;
+	unsigned char buf[65536];
+	int fd;
+	ssize_t n;
+
+	fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0) {
+		snprintf(err, errlen, "Nie można odczytać %s do SHA-256: %s",
+		    path, strerror(errno));
+		return -1;
+	}
+	SHA256Init(&ctx);
+	for (;;) {
+		n = read(fd, buf, sizeof buf);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			snprintf(err, errlen, "Błąd odczytu %s: %s",
+			    path, strerror(errno));
+			close(fd);
+			return -1;
+		}
+		if (n == 0)
+			break;
+		SHA256Update(&ctx, buf, (size_t)n);
+	}
+	close(fd);
+	SHA256Final(digest, &ctx);
+	return 0;
+}
+
+int
+pm_ffs_shrink_validate_backup_dir(const char *dir, const PmDisk *disk,
+    const PmPartition *part, uint64_t need_bytes, uint64_t *avail_out,
+    int *same_disk_out, char *err, size_t errlen)
+{
+	struct statfs sfs;
+	char clean[PM_TEXT_LEN], resolved[PATH_MAX];
+	uint64_t avail = 0;
+	size_t len;
+
+	if (avail_out != NULL)
+		*avail_out = 0;
+	if (same_disk_out != NULL)
+		*same_disk_out = 0;
+	if (dir == NULL || dir[0] == '\0') {
+		snprintf(err, errlen,
+		    "SHRINK FFS wymaga jawnego, trwałego katalogu roboczego "
+		    "poza /tmp, /var/tmp i zmniejszanym systemem plików");
+		return -1;
+	}
+	if (strlcpy(clean, dir, sizeof clean) >= sizeof clean) {
+		snprintf(err, errlen,
+		    "Katalog kopii dump nie istnieje lub nie jest "
+		    "katalogiem: %s", dir);
+		return -1;
+	}
+	len = strlen(clean);
+	while (len > 1 && clean[len - 1] == '/')
+		clean[--len] = '\0';
+	if (pm_backup_dir_validate(clean, disk, part, &avail, err,
+	    errlen) != 0)
+		return -1;
+	if (realpath(clean, resolved) == NULL) {
+		snprintf(err, errlen,
+		    "Katalog kopii dump nie istnieje lub nie jest "
+		    "katalogiem: %s", clean);
+		return -1;
+	}
+	if (access(resolved, W_OK | X_OK) != 0) {
+		snprintf(err, errlen,
+		    "SHRINK FFS: brak uprawnień zapisu w katalogu kopii %s",
+		    clean);
+		return -1;
+	}
+	if (statfs(resolved, &sfs) != 0) {
+		snprintf(err, errlen,
+		    "SHRINK FFS: nie można sprawdzić systemu plików %s: %s",
+		    clean, strerror(errno));
+		return -1;
+	}
+	if (same_disk_out != NULL && disk != NULL && disk->name[0] != '\0' &&
+	    strncmp(sfs.f_mntfromname, "/dev/", 5) == 0) {
+		char bdisk[PM_NAME_LEN], blet[4];
+
+		if (pm_dev_to_disk(sfs.f_mntfromname, bdisk, sizeof bdisk,
+		    blet, sizeof blet) == 0 && strcmp(bdisk, disk->name) == 0)
+			*same_disk_out = 1;
+	}
+	if (avail_out != NULL)
+		*avail_out = avail;
+	if (need_bytes > 0 && avail < need_bytes) {
+		char have_h[32], need_h[32];
+
+		pm_human_iec(avail, have_h, sizeof have_h);
+		pm_human_iec(need_bytes, need_h, sizeof need_h);
+		snprintf(err, errlen,
+		    "SHRINK FFS: za mało wolnego miejsca w %s na bezpieczną "
+		    "kopię dump (%s dostępne, wymagane >= %s)",
+		    clean, have_h, need_h);
+		return -1;
+	}
+	return 0;
+}
+
+void
+pm_ffs_tree_free(PmFfsTree *tree)
+{
+	size_t i;
+
+	if (tree == NULL)
+		return;
+	for (i = 0; i < tree->count; i++) {
+		free(tree->items[i].relpath);
+		free(tree->items[i].link_target);
+		free(tree->items[i].hardlink_ref);
+	}
+	free(tree->items);
+	tree->items = NULL;
+	tree->count = 0;
+	tree->cap = 0;
+}
+
+static int
+ffs_tree_push(PmFfsTree *tree, const PmFfsTreeEntry *e)
+{
+	if (tree->count == tree->cap) {
+		size_t ncap = tree->cap == 0 ? 64 : tree->cap * 2;
+		PmFfsTreeEntry *ni;
+
+		if (ncap < tree->cap)
+			return -1;
+		ni = reallocarray(tree->items, ncap, sizeof *ni);
+		if (ni == NULL)
+			return -1;
+		tree->items = ni;
+		tree->cap = ncap;
+	}
+	tree->items[tree->count++] = *e;
+	return 0;
+}
+
+static int
+ffs_tree_entry_cmp(const void *a, const void *b)
+{
+	const PmFfsTreeEntry *ea = a;
+	const PmFfsTreeEntry *eb = b;
+
+	return strcmp(ea->relpath, eb->relpath);
+}
+
+static int
+ffs_tree_walk(const char *root, const char *rel, PmFfsTree *tree,
+    char *err, size_t errlen)
+{
+	char full[PATH_MAX];
+	struct stat st;
+	PmFfsTreeEntry e;
+
+	if (rel[0] == '\0')
+		snprintf(full, sizeof full, "%s", root);
+	else
+		snprintf(full, sizeof full, "%s/%s", root, rel);
+	if (lstat(full, &st) != 0) {
+		snprintf(err, errlen, "Weryfikacja FFS: lstat %s: %s",
+		    rel[0] ? rel : ".", strerror(errno));
+		return -1;
+	}
+	memset(&e, 0, sizeof e);
+	e.relpath = strdup(rel[0] ? rel : ".");
+	if (e.relpath == NULL) {
+		snprintf(err, errlen, "Weryfikacja FFS: brak pamięci");
+		return -1;
+	}
+	e.mode = st.st_mode & (S_IFMT | 07777);
+	e.uid = st.st_uid;
+	e.gid = st.st_gid;
+	e.flags = st.st_flags;
+	e.rdev = (S_ISCHR(st.st_mode) || S_ISBLK(st.st_mode)) ? st.st_rdev : 0;
+	e.size = (S_ISREG(st.st_mode) || S_ISLNK(st.st_mode)) ?
+	    (uint64_t)st.st_size : 0;
+	e.atime_sec = (int64_t)st.st_atim.tv_sec;
+	e.atime_nsec = st.st_atim.tv_nsec;
+	e.mtime_sec = (int64_t)st.st_mtim.tv_sec;
+	e.mtime_nsec = st.st_mtim.tv_nsec;
+	e.nlink = S_ISDIR(st.st_mode) ? 0 : st.st_nlink;
+	e.dev = st.st_dev;
+	e.ino = st.st_ino;
+
+	if (S_ISREG(st.st_mode)) {
+		if (ffs_sha256_file(full, e.sha256, err, errlen) != 0) {
+			free(e.relpath);
+			return -1;
+		}
+		e.has_sha256 = 1;
+	} else if (S_ISLNK(st.st_mode)) {
+		char lbuf[PATH_MAX];
+		ssize_t ln = readlink(full, lbuf, sizeof lbuf - 1);
+
+		if (ln < 0) {
+			snprintf(err, errlen, "Weryfikacja FFS: readlink %s: %s",
+			    rel, strerror(errno));
+			free(e.relpath);
+			return -1;
+		}
+		lbuf[ln] = '\0';
+		e.link_target = strdup(lbuf);
+		if (e.link_target == NULL) {
+			snprintf(err, errlen, "Weryfikacja FFS: brak pamięci");
+			free(e.relpath);
+			return -1;
+		}
+	}
+	if (ffs_tree_push(tree, &e) != 0) {
+		free(e.relpath);
+		free(e.link_target);
+		snprintf(err, errlen, "Weryfikacja FFS: brak pamięci");
+		return -1;
+	}
+	if (S_ISDIR(st.st_mode)) {
+		DIR *d = opendir(full);
+		struct dirent *de;
+
+		if (d == NULL) {
+			snprintf(err, errlen, "Weryfikacja FFS: opendir %s: %s",
+			    rel[0] ? rel : ".", strerror(errno));
+			return -1;
+		}
+		while ((de = readdir(d)) != NULL) {
+			char child[PATH_MAX];
+
+			if (strcmp(de->d_name, ".") == 0 ||
+			    strcmp(de->d_name, "..") == 0)
+				continue;
+			if (rel[0] == '\0')
+				snprintf(child, sizeof child, "%s", de->d_name);
+			else
+				snprintf(child, sizeof child, "%s/%s", rel,
+				    de->d_name);
+			if (ffs_tree_walk(root, child, tree, err, errlen) != 0) {
+				closedir(d);
+				return -1;
+			}
+		}
+		closedir(d);
+	}
+	return 0;
+}
+
+int
+pm_ffs_tree_snapshot(const char *root, PmFfsTree *tree, char *err,
+    size_t errlen)
+{
+	size_t i, j;
+
+	memset(tree, 0, sizeof *tree);
+	if (root == NULL || root[0] == '\0') {
+		snprintf(err, errlen, "Weryfikacja FFS: brak katalogu źródłowego");
+		return -1;
+	}
+	if (ffs_tree_walk(root, "", tree, err, errlen) != 0) {
+		pm_ffs_tree_free(tree);
+		return -1;
+	}
+	if (tree->count > 1)
+		qsort(tree->items, tree->count, sizeof *tree->items,
+		    ffs_tree_entry_cmp);
+	for (i = 0; i < tree->count; i++) {
+		if (tree->items[i].nlink <= 1)
+			continue;
+		for (j = 0; j < i; j++) {
+			if (tree->items[j].nlink > 1 &&
+			    tree->items[j].dev == tree->items[i].dev &&
+			    tree->items[j].ino == tree->items[i].ino) {
+				tree->items[i].hardlink_ref =
+				    strdup(tree->items[j].relpath);
+				if (tree->items[i].hardlink_ref == NULL) {
+					pm_ffs_tree_free(tree);
+					snprintf(err, errlen,
+					    "Weryfikacja FFS: brak pamięci");
+					return -1;
+				}
+				break;
+			}
+		}
+	}
+	return 0;
+}
+
+int
+pm_ffs_tree_compare(const PmFfsTree *before, const PmFfsTree *after,
+    char *err, size_t errlen)
+{
+	size_t i;
+
+	if (before == NULL || after == NULL) {
+		snprintf(err, errlen, "Weryfikacja FFS: brak migawki drzewa");
+		return -1;
+	}
+	if (before->count != after->count) {
+		snprintf(err, errlen,
+		    "Weryfikacja FFS: niezgodna liczba obiektów "
+		    "(przed=%zu, po=%zu)", before->count, after->count);
+		return -1;
+	}
+	for (i = 0; i < before->count; i++) {
+		const PmFfsTreeEntry *a = &before->items[i];
+		const PmFfsTreeEntry *b = &after->items[i];
+		int is_root = strcmp(a->relpath, ".") == 0;
+
+		if (strcmp(a->relpath, b->relpath) != 0) {
+			snprintf(err, errlen,
+			    "Weryfikacja FFS: niezgodna hierarchia "
+			    "(oczekiwano '%s', wykryto '%s')",
+			    a->relpath, b->relpath);
+			return -1;
+		}
+		if (a->mode != b->mode) {
+			snprintf(err, errlen,
+			    "Weryfikacja FFS: niezgodny typ/uprawnienia dla "
+			    "'%s' (0%o != 0%o)", a->relpath,
+			    (unsigned int)a->mode, (unsigned int)b->mode);
+			return -1;
+		}
+		if (a->uid != b->uid || a->gid != b->gid) {
+			snprintf(err, errlen,
+			    "Weryfikacja FFS: niezgodny właściciel dla '%s' "
+			    "(%u:%u != %u:%u)", a->relpath,
+			    (unsigned int)a->uid, (unsigned int)a->gid,
+			    (unsigned int)b->uid, (unsigned int)b->gid);
+			return -1;
+		}
+		if (a->flags != b->flags) {
+			snprintf(err, errlen,
+			    "Weryfikacja FFS: niezgodne flagi BSD dla '%s' "
+			    "(0x%x != 0x%x)", a->relpath,
+			    (unsigned int)a->flags, (unsigned int)b->flags);
+			return -1;
+		}
+		if (a->rdev != b->rdev) {
+			snprintf(err, errlen,
+			    "Weryfikacja FFS: niezgodny węzeł specjalny '%s'",
+			    a->relpath);
+			return -1;
+		}
+		if (a->size != b->size) {
+			snprintf(err, errlen,
+			    "Weryfikacja FFS: niezgodny rozmiar '%s' "
+			    "(%llu != %llu)", a->relpath,
+			    (unsigned long long)a->size,
+			    (unsigned long long)b->size);
+			return -1;
+		}
+		if (!is_root && a->mtime_sec != b->mtime_sec) {
+			snprintf(err, errlen,
+			    "Weryfikacja FFS: niezgodny mtime dla '%s' "
+			    "(%lld != %lld)", a->relpath,
+			    (long long)a->mtime_sec, (long long)b->mtime_sec);
+			return -1;
+		}
+		if (a->nlink != b->nlink) {
+			snprintf(err, errlen,
+			    "Weryfikacja FFS: niezgodna liczba dowiązań "
+			    "twardych dla '%s' (%u != %u)", a->relpath,
+			    (unsigned int)a->nlink, (unsigned int)b->nlink);
+			return -1;
+		}
+		if ((a->hardlink_ref == NULL) != (b->hardlink_ref == NULL) ||
+		    (a->hardlink_ref != NULL &&
+		    strcmp(a->hardlink_ref, b->hardlink_ref) != 0)) {
+			snprintf(err, errlen,
+			    "Weryfikacja FFS: niezgodna topologia dowiązań "
+			    "twardych dla '%s'", a->relpath);
+			return -1;
+		}
+		if ((a->link_target == NULL) != (b->link_target == NULL) ||
+		    (a->link_target != NULL &&
+		    strcmp(a->link_target, b->link_target) != 0)) {
+			snprintf(err, errlen,
+			    "Weryfikacja FFS: niezgodny cel symlinku '%s'",
+			    a->relpath);
+			return -1;
+		}
+		if (a->has_sha256 != b->has_sha256 ||
+		    (a->has_sha256 && memcmp(a->sha256, b->sha256, 32) != 0)) {
+			snprintf(err, errlen,
+			    "Weryfikacja FFS: niezgodny SHA-256 pliku '%s'",
+			    a->relpath);
+			return -1;
+		}
+	}
+	return 0;
+}
+
+int
+pm_ffs_tree_restore_symlink_times(const char *root, const PmFfsTree *before,
+    char *err, size_t errlen)
+{
+	size_t i;
+
+	if (root == NULL || root[0] == '\0' || before == NULL) {
+		snprintf(err, errlen,
+		    "SHRINK FFS: brak parametrów przywracania czasów symlinków");
+		return -1;
+	}
+	for (i = 0; i < before->count; i++) {
+		const PmFfsTreeEntry *e = &before->items[i];
+		char full[PATH_MAX];
+		struct stat st;
+		struct timespec ts[2];
+
+		if (!S_ISLNK(e->mode))
+			continue;
+		if (e->relpath == NULL || e->relpath[0] == '\0' ||
+		    e->relpath[0] == '/' || strcmp(e->relpath, ".") == 0) {
+			snprintf(err, errlen,
+			    "SHRINK FFS: nieprawidłowa ścieżka symlinku w migawce");
+			return -1;
+		}
+		if (snprintf(full, sizeof full, "%s/%s", root, e->relpath) >=
+		    (int)sizeof full) {
+			snprintf(err, errlen,
+			    "SHRINK FFS: ścieżka symlinku '%s' jest zbyt długa",
+			    e->relpath);
+			return -1;
+		}
+		if (lstat(full, &st) != 0) {
+			snprintf(err, errlen,
+			    "SHRINK FFS: brak odtworzonego symlinku '%s': %s",
+			    e->relpath, strerror(errno));
+			return -1;
+		}
+		if (!S_ISLNK(st.st_mode)) {
+			snprintf(err, errlen,
+			    "SHRINK FFS: obiekt '%s' po restore nie jest symlinkiem",
+			    e->relpath);
+			return -1;
+		}
+		ts[0].tv_sec = (time_t)e->atime_sec;
+		ts[0].tv_nsec = e->atime_nsec;
+		ts[1].tv_sec = (time_t)e->mtime_sec;
+		ts[1].tv_nsec = e->mtime_nsec;
+		if (utimensat(AT_FDCWD, full, ts, AT_SYMLINK_NOFOLLOW) != 0) {
+			snprintf(err, errlen,
+			    "SHRINK FFS: nie można przywrócić mtime symlinku '%s': %s",
+			    e->relpath, strerror(errno));
+			return -1;
+		}
+	}
+	return 0;
+}
+
+static int
+ffs_restore_output_has_error(const char *out)
+{
+	static const char *const markers[] = {
+		"read error",
+		"tape read",
+		"resync",
+		"checksum",
+		"corrupt",
+		"missing",
+		"premature end",
+		"bad block",
+		"cannot open",
+		"cannot create",
+		"write failed",
+		"no space left"
+	};
+	size_t i;
+
+	if (out == NULL || out[0] == '\0')
+		return 0;
+	for (i = 0; i < sizeof markers / sizeof markers[0]; i++) {
+		if (contains_ci(out, markers[i]))
+			return 1;
+	}
+	return 0;
+}
+
+static int
+ffs_shrink_run_tool_dispatch(const PmFfsShrinkHooks *hooks, char *const argv[],
+    const char *cwd, char *out, size_t outlen, char *err, size_t errlen)
+{
+	if (hooks != NULL && hooks->run_tool != NULL)
+		return hooks->run_tool(argv, cwd, out, outlen, err, errlen,
+		    hooks->ctx);
+	return run_tool_checked_out_cwd(argv, cwd, out, outlen, err, errlen);
+}
+
+static const char *
+ffs_shrink_stage_state(PmFfsShrinkStage stage)
+{
+	switch (stage) {
+	case PM_FFS_STAGE_DUMP_VERIFIED:
+		return "tablica partycji niezmieniona; źródłowy FFS nienaruszony";
+	case PM_FFS_STAGE_TABLE_WRITING:
+		return "tablica partycji w nieznanym stanie (możliwy częściowy zapis); "
+		    "newfs nieuruchomiony";
+	case PM_FFS_STAGE_TABLE_WRITTEN:
+		return "tablica partycji zapisana; newfs nieuruchomiony";
+	case PM_FFS_STAGE_NEWFS_STARTED:
+		return "newfs rozpoczęty; stan nowego FFS niepewny (możliwy częściowy zapis)";
+	case PM_FFS_STAGE_NEWFS_DONE:
+		return "newfs zakończony pomyślnie; pusty FFS utworzony, restore nieuruchomiony";
+	case PM_FFS_STAGE_RESTORE_STARTED:
+		return "restore rozpoczęty, ale nieukończony; stan odtworzonych danych częściowy lub niepewny";
+	case PM_FFS_STAGE_RESTORED:
+		return "odtwarzanie zakończone, ale weryfikacja integralności/SHA-256 nie powiodła się";
+	case PM_FFS_STAGE_VERIFIED:
+		return "pełna weryfikacja danych zakończona pomyślnie, ale ponowny odczyt granic nie powiódł się";
+	default:
+		return "operacja przerwana przed pełną weryfikacją";
+	}
+}
+
+static void
+ffs_shrink_preserve_on_error(PmFfsShrinkCtx *ctx, const PmFfsShrinkHooks *hooks,
+    const char *orig_err, char *err, size_t errlen)
+{
+	char saved[256];
+	char uerr[128];
+
+	if (ctx == NULL || !ctx->active)
+		return;
+	if (ctx->mounted_tmp) {
+		char *uargv[] = { (char *)"/sbin/umount", ctx->mntdir, NULL };
+
+		(void)ffs_shrink_run_tool_dispatch(hooks, uargv, NULL, NULL, 0,
+		    uerr, sizeof uerr);
+		ctx->mounted_tmp = 0;
+	}
+	if (ctx->mntdir[0] != '\0')
+		(void)rmdir(ctx->mntdir);
+	strlcpy(saved, orig_err != NULL && orig_err[0] != '\0' ?
+	    orig_err : "błąd operacji", sizeof saved);
+	snprintf(err, errlen,
+	    "SHRINK FFS nie powiódł się (%s); stan: %s; "
+	    "brak automatycznego cofania — zweryfikowana kopia dump "
+	    "zachowana w %s",
+	    saved, ffs_shrink_stage_state(ctx->stage), ctx->dump_path);
+}
+
+static void
+ffs_shrink_cleanup_on_success(PmFfsShrinkCtx *ctx)
+{
+	if (ctx == NULL)
+		return;
+	if (ctx->mntdir[0] != '\0')
+		(void)rmdir(ctx->mntdir);
+	if (ctx->dump_path[0] != '\0')
+		(void)unlink(ctx->dump_path);
+	if (ctx->info_path[0] != '\0')
+		(void)unlink(ctx->info_path);
+	if (ctx->work_dir[0] != '\0')
+		(void)rmdir(ctx->work_dir);
+	pm_ffs_tree_free(&ctx->before_snap);
+	ctx->active = 0;
+}
+
+static void
+ffs_shrink_cleanup_pre_destructive(PmFfsShrinkCtx *ctx,
+    const PmFfsShrinkHooks *hooks)
+{
+	char uerr[128];
+
+	if (ctx == NULL)
+		return;
+	if (ctx->mounted_tmp) {
+		char *uargv[] = { (char *)"/sbin/umount", ctx->mntdir, NULL };
+
+		(void)ffs_shrink_run_tool_dispatch(hooks, uargv, NULL, NULL, 0,
+		    uerr, sizeof uerr);
+		ctx->mounted_tmp = 0;
+	}
+	ffs_shrink_cleanup_on_success(ctx);
+}
+
+static int
+ffs_shrink_write_info(const PmFfsShrinkCtx *ctx, char *err, size_t errlen)
+{
+	int fd;
+	char buf[1024];
+	int n;
+
+	fd = open(ctx->info_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW |
+	    O_CLOEXEC, 0600);
+	if (fd < 0) {
+		snprintf(err, errlen,
+		    "SHRINK FFS: nie można zapisać metadanych kopii: %s",
+		    strerror(errno));
+		return -1;
+	}
+	n = snprintf(buf, sizeof buf,
+	    "OPENPARTED FFS RECOVERY INFO\n"
+	    "dump=%s\n"
+	    "dump_sha256=%s\n"
+	    "ffs_version=%d\n"
+	    "before_bytes=%llu\n"
+	    "target_bytes=%llu\n"
+	    "entries=%zu\n"
+	    "recovery_hint=newfs -O %d %s && mount -o nodev,nosuid %s /mnt && "
+	    "(cd /mnt && restore -r -f %s) && umount /mnt && fsck_ffs -fn %s\n",
+	    ctx->dump_path, ctx->dump_sha, ctx->ffs2 ? 2 : 1,
+	    (unsigned long long)ctx->before_bytes,
+	    (unsigned long long)ctx->target_bytes, ctx->before_snap.count,
+	    ctx->ffs2 ? 2 : 1, ctx->partpath, ctx->blockpath, ctx->dump_path,
+	    ctx->partpath);
+	if (n < 0 || (size_t)n >= sizeof buf ||
+	    write(fd, buf, (size_t)n) != n || fsync(fd) != 0) {
+		snprintf(err, errlen,
+		    "SHRINK FFS: błąd trwałego zapisu metadanych kopii: %s",
+		    strerror(errno));
+		close(fd);
+		return -1;
+	}
+	close(fd);
+	return 0;
+}
+
+/*
+ * Etap przygotowania (przed jakąkolwiek zmianą destrukcyjną):
+ *   1. trwały katalog kopii poza /tmp i mfs z wymaganym miejscem,
+ *   2. montaż RO źródła i migawka drzewa (SHA-256 + pełne metadane),
+ *   3. dump -0 -a + fsync pliku i katalogu + pełny odczyt SHA-256 kopii,
+ *   4. weryfikacja katalogu kopii przez restore -t.
+ */
+static int
+ffs_shrink_prepare_ctx(PmFfsShrinkCtx *ctx, const char *bdir,
+    const PmDisk *disk, const PmPartition *part, const char *partpath,
+    const char *blockpath, int ffs2, uint64_t before_bytes,
+    uint64_t target_bytes, uint64_t used_bytes, const PmFfsShrinkHooks *hooks,
+    char *err, size_t errlen)
+{
+	uint64_t need_bytes, need_tmp, avail_b = 0;
+	int same_disk = 0;
+	struct stat dst;
+	unsigned char digest[32];
+	char clean_bdir[PM_TEXT_LEN];
+	char *argv[8];
+	size_t blen;
+
+	memset(ctx, 0, sizeof *ctx);
+	ctx->ffs2 = ffs2;
+	ctx->before_bytes = before_bytes;
+	ctx->target_bytes = target_bytes;
+	strlcpy(ctx->partpath, partpath, sizeof ctx->partpath);
+	strlcpy(ctx->blockpath, blockpath, sizeof ctx->blockpath);
+
+	need_bytes = (used_bytes / 4) * 5 + 4ULL * 1024 * 1024;
+	if (need_bytes < 8ULL * 1024 * 1024)
+		need_bytes = 8ULL * 1024 * 1024;
+	need_tmp = (used_bytes / 2) * 3 + 16ULL * 1024 * 1024;
+	if (target_bytes < need_bytes) {
+		snprintf(err, errlen,
+		    "SHRINK FFS: cel (%llu B) zbyt mały dla danych (%llu B) "
+		    "i narzutu FFS (wymagane >= %llu B)",
+		    (unsigned long long)target_bytes,
+		    (unsigned long long)used_bytes,
+		    (unsigned long long)need_bytes);
+		return -1;
+	}
+	if (pm_ffs_shrink_validate_backup_dir(bdir, disk, part, need_tmp,
+	    &avail_b, &same_disk, err, errlen) != 0)
+		return -1;
+	strlcpy(clean_bdir, bdir, sizeof clean_bdir);
+	blen = strlen(clean_bdir);
+	while (blen > 1 && clean_bdir[blen - 1] == '/')
+		clean_bdir[--blen] = '\0';
+	{
+		char resolved_bdir[PATH_MAX], wresolved[PATH_MAX];
+		char wname[32], d1[PM_NAME_LEN], l1[4], d2[PM_NAME_LEN], l2[4];
+		struct stat bst_dir, bst_dev, wst;
+		struct statfs bsfs, wsfs;
+		struct statvfs bsvfs;
+		uint64_t pinned_avail;
+		int bdir_fd, wfd, attempt, created = 0;
+
+		if (realpath(clean_bdir, resolved_bdir) == NULL) {
+			snprintf(err, errlen,
+			    "SHRINK FFS: nie można utworzyć katalogu kopii: %s",
+			    strerror(errno));
+			return -1;
+		}
+		if (strcmp(resolved_bdir, "/tmp") == 0 ||
+		    strncmp(resolved_bdir, "/tmp/", 5) == 0 ||
+		    strcmp(resolved_bdir, "/var/tmp") == 0 ||
+		    strncmp(resolved_bdir, "/var/tmp/", 9) == 0) {
+			snprintf(err, errlen,
+			    "SHRINK FFS: katalog kopii (%s) prowadzi przez "
+			    "dowiązanie do katalogu tymczasowego (%s); "
+			    "wybierz trwały katalog poza /tmp i /var/tmp",
+			    clean_bdir, resolved_bdir);
+			return -1;
+		}
+		/*
+		 * Przypinamy deskryptor kanonicznego katalogu z O_NOFOLLOW,
+		 * powtarzamy kontrole na deskryptorze (fstat/fstatfs/fstatvfs)
+		 * i tworzymy katalog roboczy przez mkdirat(bdir_fd, ...),
+		 * eliminując okno TOCTOU podmiany symlinku przed utworzeniem.
+		 */
+		bdir_fd = open(resolved_bdir,
+		    O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+		if (bdir_fd < 0) {
+			if (errno == ELOOP)
+				snprintf(err, errlen,
+				    "SHRINK FFS: ścieżka katalogu kopii "
+				    "zmieniła się w trakcie walidacji (%s); "
+				    "przerwano przed zmianami", clean_bdir);
+			else
+				snprintf(err, errlen,
+				    "SHRINK FFS: nie można utworzyć katalogu "
+				    "kopii: %s", strerror(errno));
+			return -1;
+		}
+		if (fstat(bdir_fd, &bst_dir) != 0 || !S_ISDIR(bst_dir.st_mode) ||
+		    fstatfs(bdir_fd, &bsfs) != 0 ||
+		    fstatvfs(bdir_fd, &bsvfs) != 0) {
+			int saved_e = errno;
+
+			close(bdir_fd);
+			snprintf(err, errlen,
+			    "SHRINK FFS: nie można sprawdzić systemu plików "
+			    "%s: %s", clean_bdir, strerror(saved_e));
+			return -1;
+		}
+		if (strcasecmp(bsfs.f_fstypename, "mfs") == 0 ||
+		    strcasecmp(bsfs.f_fstypename, "tmpfs") == 0 ||
+		    strcasecmp(bsfs.f_fstypename, "procfs") == 0 ||
+		    strcasecmp(bsfs.f_fstypename, "kernfs") == 0 ||
+		    strcasecmp(bsfs.f_fstypename, "fdesc") == 0 ||
+		    strcasecmp(bsfs.f_fstypename, "cd9660") == 0) {
+			close(bdir_fd);
+			snprintf(err, errlen,
+			    "SHRINK FFS: katalog kopii (%s) leży na ulotnym "
+			    "systemie plików %s; wymagany trwały nośnik",
+			    clean_bdir, bsfs.f_fstypename);
+			return -1;
+		}
+		if ((bsfs.f_flags & MNT_RDONLY) != 0) {
+			close(bdir_fd);
+			snprintf(err, errlen,
+			    "SHRINK FFS: katalog kopii (%s) leży na systemie "
+			    "plików zamontowanym tylko do odczytu", clean_bdir);
+			return -1;
+		}
+		if (strcmp(bsfs.f_mntonname, "/tmp") == 0 ||
+		    strncmp(bsfs.f_mntonname, "/tmp/", 5) == 0 ||
+		    strcmp(bsfs.f_mntonname, "/var/tmp") == 0 ||
+		    strncmp(bsfs.f_mntonname, "/var/tmp/", 9) == 0) {
+			close(bdir_fd);
+			snprintf(err, errlen,
+			    "SHRINK FFS: ścieżka katalogu kopii zmieniła się "
+			    "w trakcie walidacji (%s); przerwano przed "
+			    "zmianami", clean_bdir);
+			return -1;
+		}
+		if (blockpath != NULL && blockpath[0] == '/' &&
+		    (strcmp(bsfs.f_mntfromname, blockpath) == 0 ||
+		    (stat(blockpath, &bst_dev) == 0 &&
+		    S_ISBLK(bst_dev.st_mode) &&
+		    bst_dev.st_rdev == bst_dir.st_dev) ||
+		    (strncmp(bsfs.f_mntfromname, "/dev/", 5) == 0 &&
+		    pm_dev_to_disk(bsfs.f_mntfromname, d1, sizeof d1, l1,
+		    sizeof l1) == 0 &&
+		    pm_dev_to_disk(blockpath, d2, sizeof d2, l2,
+		    sizeof l2) == 0 &&
+		    strcmp(d1, d2) == 0 && l1[0] == l2[0]))) {
+			close(bdir_fd);
+			snprintf(err, errlen,
+			    "Katalog kopii dump (%s) nie może znajdować się "
+			    "na zmniejszanej partycji (%s)",
+			    clean_bdir, blockpath);
+			return -1;
+		}
+		pinned_avail = (uint64_t)bsvfs.f_bavail *
+		    (uint64_t)bsvfs.f_frsize;
+		if (pinned_avail < need_tmp) {
+			char have_h[32], need_h[32];
+
+			close(bdir_fd);
+			pm_human_iec(pinned_avail, have_h, sizeof have_h);
+			pm_human_iec(need_tmp, need_h, sizeof need_h);
+			snprintf(err, errlen,
+			    "SHRINK FFS: za mało wolnego miejsca w %s na "
+			    "bezpieczną kopię dump (%s dostępne, wymagane >= %s)",
+			    clean_bdir, have_h, need_h);
+			return -1;
+		}
+		for (attempt = 0; attempt < 64; attempt++) {
+			uint32_t r = arc4random();
+
+			snprintf(wname, sizeof wname, "pm-ffs-shrink.%06x",
+			    (unsigned int)(r & 0xffffffU));
+			if (mkdirat(bdir_fd, wname, 0700) == 0) {
+				created = 1;
+				break;
+			}
+			if (errno != EEXIST)
+				break;
+		}
+		if (!created) {
+			int saved_e = errno;
+
+			close(bdir_fd);
+			snprintf(err, errlen,
+			    "SHRINK FFS: nie można utworzyć katalogu kopii: %s",
+			    strerror(saved_e));
+			return -1;
+		}
+		if (snprintf(ctx->work_dir, sizeof ctx->work_dir, "%s/%s",
+		    resolved_bdir, wname) >= (int)sizeof ctx->work_dir) {
+			(void)unlinkat(bdir_fd, wname, AT_REMOVEDIR);
+			close(bdir_fd);
+			ctx->work_dir[0] = '\0';
+			snprintf(err, errlen,
+			    "SHRINK FFS: nie można utworzyć katalogu kopii: %s",
+			    strerror(ENAMETOOLONG));
+			return -1;
+		}
+		wfd = open(ctx->work_dir,
+		    O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+		if (wfd < 0 || fstat(wfd, &wst) != 0 || !S_ISDIR(wst.st_mode) ||
+		    wst.st_dev != bst_dir.st_dev || wst.st_uid != geteuid() ||
+		    (wst.st_mode & 0777) != 0700 ||
+		    fstatfs(wfd, &wsfs) != 0 ||
+		    memcmp(&wsfs.f_fsid, &bsfs.f_fsid, sizeof wsfs.f_fsid) != 0 ||
+		    realpath(ctx->work_dir, wresolved) == NULL ||
+		    strcmp(wresolved, ctx->work_dir) != 0) {
+			if (wfd >= 0)
+				close(wfd);
+			(void)unlinkat(bdir_fd, wname, AT_REMOVEDIR);
+			close(bdir_fd);
+			ctx->work_dir[0] = '\0';
+			snprintf(err, errlen,
+			    "SHRINK FFS: ścieżka katalogu kopii zmieniła się "
+			    "w trakcie walidacji (%s); przerwano przed "
+			    "zmianami", clean_bdir);
+			return -1;
+		}
+		close(wfd);
+		close(bdir_fd);
+	}
+	snprintf(ctx->mntdir, sizeof ctx->mntdir, "%s/mnt", ctx->work_dir);
+	snprintf(ctx->dump_path, sizeof ctx->dump_path, "%s/backup.dump",
+	    ctx->work_dir);
+	snprintf(ctx->info_path, sizeof ctx->info_path, "%s/backup.info",
+	    ctx->work_dir);
+	if (mkdir(ctx->mntdir, 0700) != 0) {
+		snprintf(err, errlen,
+		    "SHRINK FFS: nie można utworzyć punktu montowania: %s",
+		    strerror(errno));
+		goto pre_fail;
+	}
+
+	/* 1. Montaż źródłowego FFS wyłącznie do odczytu i migawka SHA-256. */
+	argv[0] = (char *)"/sbin/mount";
+	argv[1] = (char *)"-r";
+	argv[2] = (char *)"-o";
+	argv[3] = (char *)"nodev,nosuid,noexec";
+	argv[4] = ctx->blockpath;
+	argv[5] = ctx->mntdir;
+	argv[6] = NULL;
+	if (ffs_shrink_run_tool_dispatch(hooks, argv, NULL, NULL, 0, err,
+	    errlen) != 0)
+		goto pre_fail;
+	ctx->mounted_tmp = 1;
+	if (pm_ffs_tree_snapshot(ctx->mntdir, &ctx->before_snap, err,
+	    errlen) != 0)
+		goto pre_fail;
+	argv[0] = (char *)"/sbin/umount";
+	argv[1] = ctx->mntdir;
+	argv[2] = NULL;
+	if (ffs_shrink_run_tool_dispatch(hooks, argv, NULL, NULL, 0, err,
+	    errlen) != 0)
+		goto pre_fail;
+	ctx->mounted_tmp = 0;
+
+	/* 2. Utworzenie kopii dump i trwały zapis na nośniku (fsync). */
+	argv[0] = (char *)"/sbin/dump";
+	argv[1] = (char *)"-0";
+	argv[2] = (char *)"-a";
+	argv[3] = (char *)"-f";
+	argv[4] = ctx->dump_path;
+	argv[5] = ctx->partpath;
+	argv[6] = NULL;
+	if (ffs_shrink_run_tool_dispatch(hooks, argv, NULL, NULL, 0, err,
+	    errlen) != 0 ||
+	    stat(ctx->dump_path, &dst) != 0 || dst.st_size == 0) {
+		if (err[0] == '\0')
+			snprintf(err, errlen,
+			    "SHRINK FFS: utworzenie kopii dump nie powiodło się");
+		goto pre_fail;
+	}
+	if (ffs_fsync_path(ctx->dump_path, 0) != 0 ||
+	    ffs_fsync_path(ctx->work_dir, 1) != 0) {
+		snprintf(err, errlen,
+		    "SHRINK FFS: fsync kopii dump nie powiódł się: %s",
+		    strerror(errno));
+		goto pre_fail;
+	}
+	/* Pełny odczyt zapisanej kopii z nośnika + obliczenie SHA-256. */
+	if (ffs_sha256_file(ctx->dump_path, digest, err, errlen) != 0)
+		goto pre_fail;
+	pm_sha256_hex(digest, ctx->dump_sha, sizeof ctx->dump_sha);
+
+	/* 3. Weryfikacja struktury archiwum dump (restore -t). */
+	argv[0] = (char *)"/sbin/restore";
+	argv[1] = (char *)"-t";
+	argv[2] = (char *)"-f";
+	argv[3] = ctx->dump_path;
+	argv[4] = NULL;
+	if (ffs_shrink_run_tool_dispatch(hooks, argv, NULL, NULL, 0, err,
+	    errlen) != 0)
+		goto pre_fail;
+	if (ffs_shrink_write_info(ctx, err, errlen) != 0 ||
+	    ffs_fsync_path(ctx->work_dir, 1) != 0)
+		goto pre_fail;
+
+	ctx->active = 1;
+	ctx->stage = PM_FFS_STAGE_DUMP_VERIFIED;
+	(void)same_disk;
+	return 0;
+
+pre_fail:
+	ffs_shrink_cleanup_pre_destructive(ctx, hooks);
+	return -1;
+}
+
+/*
+ * Etap po zapisaniu zmniejszonych granic tablicy partycji:
+ *   1. newfs -O <1|2>
+ *   2. mount + restore -r (BEZ -y!) + wykrycie błędów w wyjściu
+ *   3. umount + niezależne fsck_ffs -fn + kontrola rozmiaru FFS
+ *   4. ponowny montaż RO + pełna weryfikacja drzewa (SHA-256 + metadane)
+ * Kopia dump NIE jest usuwana tutaj — dopiero po końcowym pm_verify_reload().
+ */
+static int
+ffs_shrink_restore_and_verify_ctx(PmFfsShrinkCtx *ctx,
+    const PmFfsShrinkHooks *hooks, uint64_t *after_out, char *err,
+    size_t errlen)
+{
+	char fver[4], symtab[600], rout[2048] = "";
+	char *argv[8];
+	uint64_t ffs_after = 0;
+	PmFfsTree after_snap;
+
+	memset(&after_snap, 0, sizeof after_snap);
+	snprintf(fver, sizeof fver, "%d", ctx->ffs2 ? 2 : 1);
+	snprintf(symtab, sizeof symtab, "%s/restoresymtable", ctx->mntdir);
+
+	/* 1. newfs — ustawiamy NEWFS_STARTED przed startem zapisu na partycji */
+	argv[0] = (char *)"/sbin/newfs";
+	argv[1] = (char *)"-O";
+	argv[2] = fver;
+	argv[3] = ctx->partpath;
+	argv[4] = NULL;
+	ctx->stage = PM_FFS_STAGE_NEWFS_STARTED;
+	if (ffs_shrink_run_tool_dispatch(hooks, argv, NULL, NULL, 0, err,
+	    errlen) != 0)
+		return -1;
+	ctx->stage = PM_FFS_STAGE_NEWFS_DONE;
+
+	/* 2. mount RW + restore -r (bez -y, aby nie akceptować błędów odczytu) */
+	argv[0] = (char *)"/sbin/mount";
+	argv[1] = (char *)"-o";
+	argv[2] = (char *)"nodev,nosuid";
+	argv[3] = ctx->blockpath;
+	argv[4] = ctx->mntdir;
+	argv[5] = NULL;
+	if (ffs_shrink_run_tool_dispatch(hooks, argv, NULL, NULL, 0, err,
+	    errlen) != 0)
+		return -1;
+	ctx->mounted_tmp = 1;
+
+	argv[0] = (char *)"/sbin/restore";
+	argv[1] = (char *)"-r";
+	argv[2] = (char *)"-f";
+	argv[3] = ctx->dump_path;
+	argv[4] = NULL;
+	ctx->stage = PM_FFS_STAGE_RESTORE_STARTED;
+	if (ffs_shrink_run_tool_dispatch(hooks, argv, ctx->mntdir, rout,
+	    sizeof rout, err, errlen) != 0)
+		return -1;
+	if (ffs_restore_output_has_error(rout)) {
+		snprintf(err, errlen,
+		    "SHRINK FFS: restore zgłosił ostrzeżenie lub błąd odczytu "
+		    "mimo kodu wyjścia 0");
+		return -1;
+	}
+	(void)unlink(symtab);
+
+	/*
+	 * OpenBSD restore(8) tworzy symlinki przez symlink(2) + lchown +
+	 * fchmodat(AT_SYMLINK_NOFOLLOW), ale nie przywraca ich atime/mtime.
+	 * Przywracamy dokładne czasy symlinków z migawki przed odmontowaniem,
+	 * zachowując pełną weryfikację mtime w pm_ffs_tree_compare().
+	 */
+	if (pm_ffs_tree_restore_symlink_times(ctx->mntdir, &ctx->before_snap,
+	    err, errlen) != 0)
+		return -1;
+
+	argv[0] = (char *)"/sbin/umount";
+	argv[1] = ctx->mntdir;
+	argv[2] = NULL;
+	if (ffs_shrink_run_tool_dispatch(hooks, argv, NULL, NULL, 0, err,
+	    errlen) != 0)
+		return -1;
+	ctx->mounted_tmp = 0;
+	ctx->stage = PM_FFS_STAGE_RESTORED;
+
+	/* 3. Niezależne fsck_ffs -fn i weryfikacja rzeczywistego rozmiaru FFS. */
+	argv[0] = (char *)"/sbin/fsck_ffs";
+	argv[1] = (char *)"-fn";
+	argv[2] = ctx->partpath;
+	argv[3] = NULL;
+	if (ffs_shrink_run_tool_dispatch(hooks, argv, NULL, NULL, 0, err,
+	    errlen) != 0)
+		return -1;
+	if (hooks != NULL && hooks->measure_fs != NULL) {
+		if (hooks->measure_fs(&ffs_after, hooks->ctx, err, errlen) != 0)
+			return -1;
+	} else {
+		ffs_after = ffs_size_path(ctx->partpath, ctx->target_bytes);
+	}
+	if (ffs_after == 0 || ffs_after > ctx->target_bytes ||
+	    ffs_after >= ctx->before_bytes) {
+		snprintf(err, errlen,
+		    "SHRINK FFS: weryfikacja rozmiaru po restore nie powiodła się "
+		    "(przed=%llu B, po=%llu B, limit=%llu B)",
+		    (unsigned long long)ctx->before_bytes,
+		    (unsigned long long)ffs_after,
+		    (unsigned long long)ctx->target_bytes);
+		return -1;
+	}
+
+	/* 4. Ponowny montaż RO i pełne porównanie drzewa (SHA-256 + metadane). */
+	argv[0] = (char *)"/sbin/mount";
+	argv[1] = (char *)"-r";
+	argv[2] = (char *)"-o";
+	argv[3] = (char *)"nodev,nosuid,noexec";
+	argv[4] = ctx->blockpath;
+	argv[5] = ctx->mntdir;
+	argv[6] = NULL;
+	if (ffs_shrink_run_tool_dispatch(hooks, argv, NULL, NULL, 0, err,
+	    errlen) != 0)
+		return -1;
+	ctx->mounted_tmp = 1;
+	if (pm_ffs_tree_snapshot(ctx->mntdir, &after_snap, err, errlen) != 0) {
+		pm_ffs_tree_free(&after_snap);
+		return -1;
+	}
+	if (pm_ffs_tree_compare(&ctx->before_snap, &after_snap, err,
+	    errlen) != 0) {
+		pm_ffs_tree_free(&after_snap);
+		return -1;
+	}
+	pm_ffs_tree_free(&after_snap);
+
+	argv[0] = (char *)"/sbin/umount";
+	argv[1] = ctx->mntdir;
+	argv[2] = NULL;
+	if (ffs_shrink_run_tool_dispatch(hooks, argv, NULL, NULL, 0, err,
+	    errlen) != 0)
+		return -1;
+	ctx->mounted_tmp = 0;
+	ctx->stage = PM_FFS_STAGE_VERIFIED;
+	if (after_out != NULL)
+		*after_out = ffs_after;
+	return 0;
+}
+
+int
+pm_ffs_shrink_run_simulated(const char *bdir, const char *partpath,
+    const char *blockpath, int ffs2, uint64_t before_bytes,
+    uint64_t target_bytes, uint64_t used_bytes,
+    const PmFfsShrinkHooks *hooks, char *preserved_dump,
+    size_t preserved_len, char *err, size_t errlen)
+{
+	PmFfsShrinkCtx ctx;
+	uint64_t after_bytes = 0;
+
+	if (preserved_dump != NULL && preserved_len > 0)
+		preserved_dump[0] = '\0';
+	if (err != NULL && errlen > 0)
+		err[0] = '\0';
+	if (ffs_shrink_prepare_ctx(&ctx, bdir, NULL, NULL, partpath, blockpath,
+	    ffs2, before_bytes, target_bytes, used_bytes, hooks, err,
+	    errlen) != 0)
+		return -1;
+	ctx.stage = PM_FFS_STAGE_TABLE_WRITING;
+	if (hooks != NULL && hooks->write_table != NULL) {
+		if (hooks->write_table(hooks->ctx, err, errlen) != 0)
+			goto fail;
+	}
+	ctx.stage = PM_FFS_STAGE_TABLE_WRITTEN;
+	if (ffs_shrink_restore_and_verify_ctx(&ctx, hooks, &after_bytes, err,
+	    errlen) != 0)
+		goto fail;
+	if (hooks != NULL && hooks->verify_reload != NULL) {
+		if (hooks->verify_reload(hooks->ctx, err, errlen) != 0)
+			goto fail;
+	}
+	ffs_shrink_cleanup_on_success(&ctx);
+	return 0;
+
+fail:
+	if (preserved_dump != NULL && preserved_len > 0)
+		strlcpy(preserved_dump, ctx.dump_path, preserved_len);
+	ffs_shrink_preserve_on_error(&ctx, hooks, err, err, errlen);
+	pm_ffs_tree_free(&ctx.before_snap);
+	return -1;
+}
+
 int
 pm_device_apply(const char *plan_path, int check_only, char *err,
     size_t errlen)
@@ -1908,15 +3302,13 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 	dev_t node_rdev = 0;
 	char *tool_argv[16];
 	char blockpath[64];
-	int ffs_shrink_active = 0;
-	int ffs_shrink_ffs2 = 0;
-	uint64_t ffs_shrink_before = 0;
-	size_t ffs_shrink_op_idx = 0;
-	char ffs_shrink_dir[512] = "";
-	char ffs_shrink_dump[560] = "";
-	int mounted, fd = -1, rc = -1, refresh_rc = 0, has_format = 0;
+	PmFfsShrinkCtx ffs_shrink;
+	uint64_t ffs_shrink_after = 0;
+	int mounted, fd = -1, rc = -1, fail_rc = 6, refresh_rc = 0;
+	int has_format = 0, started_written = 0;
 	size_t i;
 
+	memset(&ffs_shrink, 0, sizeof ffs_shrink);
 	memset(&current, 0, sizeof current);
 	memset(&final, 0, sizeof final);
 	memset(&reloaded, 0, sizeof reloaded);
@@ -1925,6 +3317,7 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 	memset(fs_size_bytes, 0, sizeof fs_size_bytes);
 	refresh_note[0] = '\0';
 	apply_partial = 0;
+	apply_partial_note = NULL;
 	snprintf(apply_stage, sizeof apply_stage, "walidacja planu");
 	if (check_plan_security(plan_path, dir, sizeof dir, base,
 	    sizeof base, &owner, err, errlen) != 0)
@@ -1934,8 +3327,11 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 	 * Jeśli GUI go nie znajdzie po braku wyniku, wie, że backend nie
 	 * wystartował i nie ma potrzeby odświeżania stanu dysku.
 	 */
-	if (!check_only && write_started(plan_path, owner, err, errlen) != 0)
-		return 2;
+	if (!check_only) {
+		if (write_started(plan_path, owner, err, errlen) != 0)
+			return 2;
+		started_written = 1;
+	}
 	if (pm_plan_load(plan_path, &dp, err, errlen) != 0) {
 		if (!check_only)
 			(void)write_result(plan_path, owner, 0, err);
@@ -2194,23 +3590,40 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 		close(fd);
 		return 5;
 	}
-	if (pm_plan_has_data_move(&dp.plan)) {
-		int moved = 0;
+	{
+		int left_resize = pm_plan_has_left_resize(&current, &dp.plan);
 
-		snprintf(apply_stage, sizeof apply_stage,
-		    "kopiowanie i weryfikacja danych partycji (MOVE)");
-		apply_partial = 1;
-		if (pm_plan_exec_moves(fd, &current, &dp.plan,
-		    device_move_progress, NULL, &moved, err, errlen) != 0) {
-			close(fd);
-			pm_disk_free(&current);
-			pm_disk_free(&final);
-			(void)write_result(plan_path, owner, 0, err);
-			return 6;
+		if (pm_plan_has_data_move(&dp.plan) || left_resize) {
+			int moved = 0;
+
+			snprintf(apply_stage, sizeof apply_stage,
+			    left_resize ?
+			    "RESIZE w lewo — etap 1/2: przenoszenie i weryfikacja danych (MOVE)" :
+			    "kopiowanie i weryfikacja danych partycji (MOVE)");
+			apply_partial = 1;
+			if (left_resize)
+				apply_partial_note =
+				    "Stan częściowy: przerwano w etapie 1/2 (MOVE); "
+				    "tablica partycji nie została zmieniona, "
+				    "etap 2/2 (GROW) nie został uruchomiony";
+			if (pm_plan_exec_moves(fd, &current, &dp.plan,
+			    device_move_progress, NULL, &moved, err, errlen) != 0) {
+				if (left_resize)
+					append_note(err, errlen, apply_partial_note);
+				close(fd);
+				fail_rc = 6;
+				goto fail;
+			}
+			if (left_resize)
+				apply_partial_note =
+				    "Stan częściowy: etap 1/2 (MOVE — dane przeniesione i zweryfikowane) "
+				    "zakończony; przerwano przed ukończeniem zapisu tablicy, "
+				    "etap 2/2 (GROW) nie został uruchomiony (brak automatycznego cofania)";
 		}
 	}
 	/* All shrink work happens before the partition table. Failure after
-	 * resize2fs starts is partial, even if the table is unchanged. */
+	 * resize starts is partial, even if the table is unchanged. */
+	pm_format_set_progress(device_format_progress, NULL);
 	for (i = 0; i < dp.plan.count; i++) {
 		const PmOperation *ro = &dp.plan.ops[i];
 		PmPartition *old = NULL, *np = NULL;
@@ -2254,18 +3667,51 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 				mount_guard.disk = &current; mount_guard.part = old;
 				bad = pm_fat_resize_guarded(partpath, np->size, fs_mount_guard, &mount_guard, err, errlen) != 0;
 			}
+		} else if (strcasecmp(old->fs, "ffsv1") == 0) {
+			if (check_shrink_target(&current, dp.device, raw, old,
+			    actual, "ffsv1", partpath, sizeof partpath, err,
+			    errlen) != 0) {
+				bad = 1;
+			} else {
+				uint32_t ss = old->sector_size != 0 ? old->sector_size : 512;
+				apply_partial = 1;
+				mount_guard.disk = &current; mount_guard.part = old;
+				bad = pm_ffsv1_shrink_guarded(partpath, old->size, np->size, ss, 0,
+				    fs_mount_guard, &mount_guard, err, errlen) != 0;
+				if (!bad)
+					pm_format_progress(PM_SHRINK_BOUNDS, 88);
+			}
+		} else if (pm_fs_can_shrink_offline(old->fs, 0)) {
+			char recovery[PATH_MAX];
+			recovery[0] = '\0';
+			if (check_shrink_target(&current, dp.device, raw, old,
+			    actual, old->fs, partpath, sizeof partpath, err,
+			    errlen) != 0) {
+				bad = 1;
+			} else {
+				uint32_t ss = old->sector_size != 0 ? old->sector_size : 512;
+				mount_guard.disk = &current; mount_guard.part = old;
+				bad = pm_bsd_migrate_shrink_guarded(partpath, 0, old->size,
+				    np->size, old->fs, ss, 0, partpath, 0, ro->backup_dir,
+				    recovery, sizeof recovery, fs_mount_guard, &mount_guard,
+				    err, errlen) != 0;
+				if (!bad || recovery[0] != '\0')
+					apply_partial = 1;
+				if (!bad)
+					pm_format_progress(PM_SHRINK_BOUNDS, 90);
+			}
 		} else if (strcasecmp(old->fs, "ffs") == 0 && old->kind == PM_KIND_LABEL) {
-			uint64_t ffs_used = 0, need_bytes = 0, need_tmp = 0, avail_b = 0;
-			struct stat dst;
-			char bdir[PM_TEXT_LEN];
-			size_t blen;
+			uint64_t ffs_used = 0, ffs_before_sz = 0;
+			int ffs_is_v2 = 0;
 
 			if (!pm_ffs_shrink_available()) {
 				snprintf(err, errlen,
 				    "SHRINK FFS wymaga /sbin/dump, /sbin/restore, /sbin/newfs, /sbin/fsck_ffs, /sbin/mount i /sbin/umount");
 				bad = 1;
 			} else if (check_shrink_target(&current, dp.device, raw, old,
-			    actual, "ffs", partpath, sizeof partpath, err, errlen) != 0) {
+			    actual, "ffs", partpath, sizeof partpath, err, errlen) != 0 ||
+			    device_block_part_path(partpath, blockpath, sizeof blockpath,
+			    err, errlen) != 0) {
 				bad = 1;
 			} else {
 				mount_guard.disk = &current;
@@ -2280,85 +3726,18 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 					if (run_tool_checked(tool_argv, err, errlen) != 0) {
 						bad = 1;
 					} else if (ffs_inspect_path(partpath, old->size,
-					    &ffs_shrink_ffs2, &ffs_shrink_before,
-					    &ffs_used) != 0 || ffs_shrink_before == 0) {
+					    &ffs_is_v2, &ffs_before_sz, &ffs_used) != 0 ||
+					    ffs_before_sz == 0) {
 						snprintf(err, errlen,
 						    "SHRINK FFS: brak potwierdzonego superbloku FFS");
 						bad = 1;
+					} else if (ffs_shrink_prepare_ctx(&ffs_shrink,
+					    ro->backup_dir, &current, old, partpath,
+					    blockpath, ffs_is_v2, ffs_before_sz,
+					    np->size, ffs_used, NULL, err, errlen) != 0) {
+						bad = 1;
 					} else {
-						need_bytes = (ffs_used / 4) * 5 + 4ULL * 1024 * 1024;
-						if (need_bytes < 8ULL * 1024 * 1024)
-							need_bytes = 8ULL * 1024 * 1024;
-						need_tmp = (ffs_used / 2) * 3 + 16ULL * 1024 * 1024;
-						if (np->size < need_bytes) {
-							snprintf(err, errlen,
-							    "SHRINK FFS: cel (%llu B) zbyt mały dla danych (%llu B) i narzutu FFS (wymagane >= %llu B)",
-							    (unsigned long long)np->size,
-							    (unsigned long long)ffs_used,
-							    (unsigned long long)need_bytes);
-							bad = 1;
-						} else {
-							snprintf(bdir, sizeof bdir, "%s",
-							    ro->backup_dir[0] != '\0' ? ro->backup_dir : "/tmp");
-							blen = strlen(bdir);
-							while (blen > 1 && bdir[blen - 1] == '/')
-								bdir[--blen] = '\0';
-							if (pm_backup_dir_validate(bdir, &current, old,
-							    &avail_b, err, errlen) != 0) {
-								bad = 1;
-							} else if (avail_b < need_tmp) {
-								char have_h[32], need_h[32];
-
-								pm_human_iec(avail_b, have_h, sizeof have_h);
-								pm_human_iec(need_tmp, need_h, sizeof need_h);
-								snprintf(err, errlen,
-								    "SHRINK FFS: za mało wolnego miejsca w %s na bezpieczną kopię dump (%s dostępne, wymagane >= %s)",
-								    bdir, have_h, need_h);
-								bad = 1;
-							} else {
-							snprintf(ffs_shrink_dir, sizeof ffs_shrink_dir,
-							    "%s/pm-ffs-shrink.XXXXXX", bdir);
-							if (mkdtemp(ffs_shrink_dir) == NULL) {
-								snprintf(err, errlen,
-								    "SHRINK FFS: nie można utworzyć katalogu kopii: %s",
-								    strerror(errno));
-								ffs_shrink_dir[0] = '\0';
-								bad = 1;
-							} else {
-								snprintf(ffs_shrink_dump, sizeof ffs_shrink_dump,
-								    "%s/backup.dump", ffs_shrink_dir);
-								tool_argv[0] = (char *)"/sbin/dump";
-								tool_argv[1] = (char *)"-0";
-								tool_argv[2] = (char *)"-a";
-								tool_argv[3] = (char *)"-f";
-								tool_argv[4] = ffs_shrink_dump;
-								tool_argv[5] = partpath;
-								tool_argv[6] = NULL;
-								if (run_tool_checked(tool_argv, err, errlen) != 0 ||
-								    stat(ffs_shrink_dump, &dst) != 0 || dst.st_size == 0) {
-									unlink(ffs_shrink_dump);
-									rmdir(ffs_shrink_dir);
-									ffs_shrink_dir[0] = '\0';
-									bad = 1;
-								} else {
-									tool_argv[0] = (char *)"/sbin/restore";
-									tool_argv[1] = (char *)"-t";
-									tool_argv[2] = (char *)"-f";
-									tool_argv[3] = ffs_shrink_dump;
-									tool_argv[4] = NULL;
-									if (run_tool_checked(tool_argv, err, errlen) != 0) {
-										unlink(ffs_shrink_dump);
-										rmdir(ffs_shrink_dir);
-										ffs_shrink_dir[0] = '\0';
-										bad = 1;
-									} else {
-										ffs_shrink_active = 1;
-										ffs_shrink_op_idx = i;
-									}
-								}
-							}
-							}
-						}
+						ffs_shrink.op_idx = i;
 					}
 				}
 			}
@@ -2371,14 +3750,16 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 		if (bad || collect_model_mounts(&current, err, errlen) != 0 ||
 		    pm_plan_mount_conflict(&current, &dp.plan, err, errlen) != 0 ||
 		    verify_device_fd(fd, &dp, &current, node_rdev, err, errlen) != 0) {
-			close(fd); pm_disk_free(&current); pm_disk_free(&final);
-			(void)write_result(plan_path, owner, 0, err);
-			return apply_partial ? 6 : 5;
+			fail_rc = apply_partial ? 6 : 5;
+			goto fail;
 		}
 	}
-	if (pm_plan_has_data_move(&dp.plan))
+	if (pm_plan_has_data_move(&dp.plan) ||
+	    pm_plan_has_left_resize(&current, &dp.plan))
 		device_move_progress(PM_MOVE_GEOMETRY, 1, 1, NULL);
 	snprintf(apply_stage, sizeof apply_stage,
+	    pm_plan_has_left_resize(&current, &dp.plan) ?
+	    "RESIZE w lewo — zapis tablicy partycji po etapie 1/2 (MOVE)" :
 	    "zapis tablicy partycji i etykiet disklabel");
 	/*
 	 * Od tego miejsca każde wyjście może oznaczać częściowy zapis:
@@ -2386,13 +3767,14 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 	 * zapis się nie udał, stan nośnika trzeba uznać za niepewny.
 	 */
 	apply_partial = 1;
+	if (ffs_shrink.active)
+		ffs_shrink.stage = PM_FFS_STAGE_TABLE_WRITING;
 	if (pm_image_write_fd(fd, &final, final.size, err, errlen) != 0) {
-		close(fd);
-		pm_disk_free(&current);
-		pm_disk_free(&final);
-		(void)write_result(plan_path, owner, 0, err);
-		return 6;
+		fail_rc = 6;
+		goto fail;
 	}
+	if (ffs_shrink.active)
+		ffs_shrink.stage = PM_FFS_STAGE_TABLE_WRITTEN;
 	/*
 	 * Nie ufamy wyłącznie jądrowej kopii etykiety: bezpośrednio czytamy
 	 * sektor disklabel z nośnika. To odróżnia błąd zapisu od sytuacji,
@@ -2414,11 +3796,8 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 			snprintf(err, errlen,
 			    "Zapis tablicy wykonany, ale weryfikacja disklabel "
 			    "na nośniku nie powiodła się: %s", verr);
-			close(fd);
-			pm_disk_free(&current);
-			pm_disk_free(&final);
-			(void)write_result(plan_path, owner, 0, err);
-			return 6;
+			fail_rc = 6;
+			goto fail;
 		}
 		/*
 		 * Partycje spoza kontenera (FAT32/NTFS) muszą mieć wpis
@@ -2431,14 +3810,12 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 			snprintf(err, errlen,
 			    "Zapis tablicy wykonany, ale weryfikacja aliasów "
 			    "disklabel na nośniku nie powiodła się: %s", verr);
-			close(fd);
-			pm_disk_free(&current);
-			pm_disk_free(&final);
-			(void)write_result(plan_path, owner, 0, err);
-			return 6;
+			fail_rc = 6;
+			goto fail;
 		}
 	}
 	close(fd);
+	fd = -1;
 	/*
 	 * Po każdym zapisie tablicy odświeżamy jądrową kopię etykiety
 	 * i weryfikujemy odczyt. Jest to konieczne także dla planów bez
@@ -2468,20 +3845,11 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 		}
 		snprintf(apply_stage, sizeof apply_stage,
 		    "odczyt po zapisie tablicy");
-		if (device_load(dp.device, &live, err, errlen, 0) != 0) {
+		if (device_load(dp.device, &live, err, errlen, 0) != 0 ||
+		    pm_verify_reload(&final, &live, 1, err, errlen) != 0) {
 			append_note(err, errlen, kernel_diag);
-			pm_disk_free(&current);
-			pm_disk_free(&final);
-			(void)write_result(plan_path, owner, 0, err);
-			return 6;
-		}
-		if (pm_verify_reload(&final, &live, 1, err, errlen) != 0) {
-			append_note(err, errlen, kernel_diag);
-			pm_disk_free(&live);
-			pm_disk_free(&current);
-			pm_disk_free(&final);
-			(void)write_result(plan_path, owner, 0, err);
-			return 6;
+			fail_rc = 6;
+			goto fail;
 		}
 		/*
 		 * Rozwiąż litery WSZYSTKICH celów FS przed pierwszym
@@ -2503,11 +3871,8 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 				    "Nie znaleziono partycji %s po zapisie "
 				    "tablicy", op->target_id);
 				append_note(err, errlen, kernel_diag);
-				pm_disk_free(&live);
-				pm_disk_free(&current);
-				pm_disk_free(&final);
-				(void)write_result(plan_path, owner, 0, err);
-				return 6;
+				fail_rc = 6;
+				goto fail;
 			}
 			if (op->kind != PM_OP_FORMAT && !is_ext_fs(part->fs) &&
 			    strcasecmp(part->fs, "NTFS") != 0 &&
@@ -2517,11 +3882,8 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 				snprintf(err, errlen,
 				    "growfs działa tylko na partycjach "
 				    "disklabel a-p");
-				pm_disk_free(&live);
-				pm_disk_free(&current);
-				pm_disk_free(&final);
-				(void)write_result(plan_path, owner, 0, err);
-				return 6;
+				fail_rc = 6;
+				goto fail;
 			}
 			if (pm_device_resolve_letter(&live, part, &letter, err,
 			    errlen) != 0) {
@@ -2534,11 +3896,8 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 					fs_size_bytes[i] = part->size;
 				} else {
 					append_note(err, errlen, kernel_diag);
-					pm_disk_free(&live);
-					pm_disk_free(&current);
-					pm_disk_free(&final);
-					(void)write_result(plan_path, owner, 0, err);
-					return 6;
+					fail_rc = 6;
+					goto fail;
 				}
 			} else {
 				letters[i] = letter;
@@ -2551,11 +3910,8 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 				    "rozmiaru partycji %s (litera %c) "
 				    "po zapisie tablicy", part->id, letter);
 				append_note(err, errlen, kernel_diag);
-				pm_disk_free(&live);
-				pm_disk_free(&current);
-				pm_disk_free(&final);
-				(void)write_result(plan_path, owner, 0, err);
-				return 6;
+				fail_rc = 6;
+				goto fail;
 			}
 			if (fs_size_bytes[i] != part->size) {
 				snprintf(err, errlen,
@@ -2564,170 +3920,63 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 				    (unsigned long long)fs_size_bytes[i],
 				    (unsigned long long)part->size);
 				append_note(err, errlen, kernel_diag);
-				pm_disk_free(&live);
-				pm_disk_free(&current);
-				pm_disk_free(&final);
-				(void)write_result(plan_path, owner, 0, err);
-				return 6;
+				fail_rc = 6;
+				goto fail;
 			}
 			if (op->kind == PM_OP_FORMAT && is_ext_fs(op->fs) &&
 			    fs_size_bytes[i] < 4096) {
 				snprintf(err, errlen,
 				    "Partycja %s jest za mała na system %s "
 				    "z blokiem 4096 B", part->id, op->fs);
-				pm_disk_free(&live);
-				pm_disk_free(&current);
-				pm_disk_free(&final);
-				(void)write_result(plan_path, owner, 0, err);
-				return 6;
+				fail_rc = 6;
+				goto fail;
 			}
 		}
 		pm_disk_free(&live);
+		memset(&live, 0, sizeof live);
 	}
-	if (ffs_shrink_active) {
-		const PmOperation *fop = &dp.plan.ops[ffs_shrink_op_idx];
+	if (ffs_shrink.active) {
+		const PmOperation *fop = &dp.plan.ops[ffs_shrink.op_idx];
 		PmPartition *fpart = NULL;
-		char mntdir[560], symtab[600], fver[4];
 		char fletter;
-		int mounted_tmp = 0, ok_restore = 0;
 
 		snprintf(apply_stage, sizeof apply_stage,
-		    "odtwarzanie zmniejszonego systemu plików FFS (newfs + restore)");
-		snprintf(fver, sizeof fver, "%d", ffs_shrink_ffs2 ? 2 : 1);
-		snprintf(mntdir, sizeof mntdir, "%s/mnt", ffs_shrink_dir);
-		snprintf(symtab, sizeof symtab, "%s/restoresymtable", mntdir);
-		if (find_part(final.parts, final.part_count, fop->target_id, &fpart) == 0 &&
-		    fpart != NULL &&
-		    (fletter = pm_partition_device_letter(fpart)) != '\0' &&
-		    pm_device_part_path(dp.device, fletter, partpath, sizeof partpath) == 0 &&
-		    device_block_part_path(partpath, blockpath, sizeof blockpath, err, errlen) == 0 &&
-		    mkdir(mntdir, 0700) == 0) {
-			tool_argv[0] = (char *)"/sbin/newfs";
-			tool_argv[1] = (char *)"-O";
-			tool_argv[2] = fver;
-			tool_argv[3] = partpath;
-			tool_argv[4] = NULL;
-			if (run_tool_checked(tool_argv, err, errlen) == 0) {
-				tool_argv[0] = (char *)"/sbin/mount";
-				tool_argv[1] = (char *)"-o";
-				tool_argv[2] = (char *)"nodev,nosuid";
-				tool_argv[3] = blockpath;
-				tool_argv[4] = mntdir;
-				tool_argv[5] = NULL;
-				if (run_tool_checked(tool_argv, err, errlen) == 0) {
-					mounted_tmp = 1;
-					tool_argv[0] = (char *)"/sbin/restore";
-					tool_argv[1] = (char *)"-r";
-					tool_argv[2] = (char *)"-y";
-					tool_argv[3] = (char *)"-f";
-					tool_argv[4] = ffs_shrink_dump;
-					tool_argv[5] = NULL;
-					if (run_tool_checked_cwd(tool_argv, mntdir, err, errlen) == 0) {
-						(void)unlink(symtab);
-						ok_restore = 1;
-					}
-				}
-			}
+		    "odtwarzanie i weryfikacja zmniejszonego FFS (newfs + restore + SHA-256 + fsck)");
+		if (find_part(final.parts, final.part_count, fop->target_id, &fpart) != 0 ||
+		    fpart == NULL ||
+		    (fletter = pm_partition_device_letter(fpart)) == '\0' ||
+		    pm_device_part_path(dp.device, fletter, ffs_shrink.partpath,
+		    sizeof ffs_shrink.partpath) != 0 ||
+		    device_block_part_path(ffs_shrink.partpath, ffs_shrink.blockpath,
+		    sizeof ffs_shrink.blockpath, err, errlen) != 0) {
+			if (err[0] == '\0')
+				snprintf(err, errlen,
+				    "SHRINK FFS: brak potwierdzonej ścieżki partycji po zapisie tablicy");
+			fail_rc = 6;
+			goto fail;
 		}
-		if (mounted_tmp) {
-			char uerr[256] = "";
-			tool_argv[0] = (char *)"/sbin/umount";
-			tool_argv[1] = mntdir;
-			tool_argv[2] = NULL;
-			if (run_tool_checked(tool_argv, uerr, sizeof uerr) != 0)
-				ok_restore = 0;
-			mounted_tmp = 0;
+		ffs_shrink.target_bytes = fpart->size;
+		if (ffs_shrink_restore_and_verify_ctx(&ffs_shrink, NULL,
+		    &ffs_shrink_after, err, errlen) != 0) {
+			fail_rc = 6;
+			goto fail;
 		}
-		if (ok_restore && fpart != NULL) {
-			uint64_t ffs_after_shrink;
-			tool_argv[0] = (char *)"/sbin/fsck_ffs";
-			tool_argv[1] = (char *)"-fn";
-			tool_argv[2] = partpath;
-			tool_argv[3] = NULL;
-			ffs_after_shrink = ffs_size_path(partpath, fpart->size);
-			if (run_tool_checked(tool_argv, err, errlen) != 0 ||
-			    ffs_after_shrink == 0 || ffs_after_shrink > fpart->size ||
-			    ffs_after_shrink >= ffs_shrink_before) {
-				if (err[0] == '\0')
-					snprintf(err, errlen,
-					    "SHRINK FFS: weryfikacja rozmiaru po restore nie powiodła się");
-				ok_restore = 0;
-			}
-		}
-		if (!ok_restore) {
-			/* Automatyczny rollback do pierwotnego rozmiaru i kopii dump. */
-			char rerr[256] = "";
-			int rfd = open(raw, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
-			int rb_ok = 0;
-			/* Restore the original geometry with the on-disk GPT identities. */
-			if (rfd >= 0 &&
-			    (current.scheme != PM_SCHEME_GPT ||
-			    pm_image_gpt_metadata_fd(rfd, &final, &current,
-			    rerr, sizeof rerr) == 0) &&
-			    pm_image_write_fd(rfd, &current, current.size, rerr, sizeof rerr) == 0) {
-				close(rfd);
-				rfd = -1;
-				(void)refresh_kernel_label(dp.device, rerr, sizeof rerr);
-				tool_argv[0] = (char *)"/sbin/newfs";
-				tool_argv[1] = (char *)"-O";
-				tool_argv[2] = fver;
-				tool_argv[3] = partpath;
-				tool_argv[4] = NULL;
-				if (run_tool_checked(tool_argv, rerr, sizeof rerr) == 0) {
-					tool_argv[0] = (char *)"/sbin/mount";
-					tool_argv[1] = (char *)"-o";
-					tool_argv[2] = (char *)"nodev,nosuid";
-					tool_argv[3] = blockpath;
-					tool_argv[4] = mntdir;
-					tool_argv[5] = NULL;
-					if (run_tool_checked(tool_argv, rerr, sizeof rerr) == 0) {
-						tool_argv[0] = (char *)"/sbin/restore";
-						tool_argv[1] = (char *)"-r";
-						tool_argv[2] = (char *)"-y";
-						tool_argv[3] = (char *)"-f";
-						tool_argv[4] = ffs_shrink_dump;
-						tool_argv[5] = NULL;
-						if (run_tool_checked_cwd(tool_argv, mntdir, rerr, sizeof rerr) == 0) {
-							(void)unlink(symtab);
-							rb_ok = 1;
-						}
-						tool_argv[0] = (char *)"/sbin/umount";
-						tool_argv[1] = mntdir;
-						tool_argv[2] = NULL;
-						(void)run_tool_checked(tool_argv, rerr, sizeof rerr);
-					}
-				}
-			}
-			if (rfd >= 0)
-				close(rfd);
-			(void)rmdir(mntdir);
-			if (rb_ok) {
-				(void)unlink(ffs_shrink_dump);
-				(void)rmdir(ffs_shrink_dir);
-			}
-			{
-				char orig[256];
-				snprintf(orig, sizeof orig, "%s", err);
-				if (rb_ok)
-					snprintf(err, errlen,
-					    "SHRINK FFS nie powiódł się (%s); dane przywrócone automatycznie (rollback OK)",
-					    orig);
-				else
-					snprintf(err, errlen,
-					    "SHRINK FFS nie powiódł się (%s); rollback niepełny — kopia dump zachowana w %s",
-					    orig, ffs_shrink_dump);
-			}
-			pm_disk_free(&current);
-			pm_disk_free(&final);
-			(void)write_result(plan_path, owner, 0, err);
-			return 6;
-		}
-		(void)rmdir(mntdir);
-		(void)unlink(ffs_shrink_dump);
-		(void)rmdir(ffs_shrink_dir);
+		snprintf(ffs_result, sizeof ffs_result,
+		    "SHRINK FFS %s: %llu → %llu B; dane SHA-256, metadane i fsck_ffs -fn zweryfikowane.",
+		    fpart->id, (unsigned long long)ffs_shrink.before_bytes,
+		    (unsigned long long)ffs_shrink_after);
 	}
-	snprintf(apply_stage, sizeof apply_stage,
-	    "formatowanie / powiększanie systemów plików");
+	if (pm_plan_has_left_resize(&current, &dp.plan)) {
+		snprintf(apply_stage, sizeof apply_stage,
+		    "RESIZE w lewo — etap 2/2: powiększanie systemu plików (GROW)");
+		apply_partial_note =
+		    "Stan częściowy: etap 1/2 (MOVE) i zapis nowych granic zakończone; "
+		    "etap 2/2 (GROW — powiększanie systemu plików) nie powiódł się "
+		    "(brak automatycznego cofania)";
+	} else {
+		snprintf(apply_stage, sizeof apply_stage,
+		    "formatowanie / powiększanie systemów plików");
+	}
 
 	/* Operacje na systemach plików w kolejności planu. */
 	for (i = 0; i < dp.plan.count; i++) {
@@ -2743,10 +3992,8 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 			snprintf(err, errlen,
 			    "Nie znaleziono partycji %s po zapisie tablicy",
 			    op->target_id);
-			pm_disk_free(&current);
-			pm_disk_free(&final);
-			(void)write_result(plan_path, owner, 0, err);
-			return 6;
+			fail_rc = 6;
+			goto fail;
 		}
 		{
 			char letter = letters[i];
@@ -2759,19 +4006,15 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 					snprintf(err, errlen,
 					    "Nie ustalono litery urządzenia dla "
 					    "partycji %s", part->id);
-					pm_disk_free(&current);
-					pm_disk_free(&final);
-					(void)write_result(plan_path, owner, 0, err);
-					return 6;
+					fail_rc = 6;
+					goto fail;
 				}
 				snprintf(partpath, sizeof partpath, "%s", raw);
 			} else if (pm_device_part_path(dp.device, letter, partpath,
 			    sizeof partpath) != 0) {
 				snprintf(err, errlen, "Nieprawidłowa ścieżka partycji");
-				pm_disk_free(&current);
-				pm_disk_free(&final);
-				(void)write_result(plan_path, owner, 0, err);
-				return 6;
+				fail_rc = 6;
+				goto fail;
 			}
 		}
 		if (op->kind == PM_OP_FORMAT) {
@@ -2789,19 +4032,15 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 				if (pm_format_staged(partpath, part, op->fs,
 				    format_guard, &g, err, errlen) == 0)
 					continue;
-				pm_disk_free(&current);
-				pm_disk_free(&final);
-				(void)write_result(plan_path, owner, 0, err);
-				return 6;
+				fail_rc = 6;
+				goto fail;
 			}
 			if (ftool == NULL) {
 				snprintf(err, errlen,
 				    "FORMAT FAILED (%s na %s): brak narzędzia do formatowania",
 				    op->fs, part->id);
-				pm_disk_free(&current);
-				pm_disk_free(&final);
-				(void)write_result(plan_path, owner, 0, err);
-				return 6;
+				fail_rc = 6;
+				goto fail;
 			}
 			if (pm_fs_is_ffs(op->fs) || pm_fs_is_fat(op->fs)) {
 				int n = 0;
@@ -2837,11 +4076,8 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 					    "Partycja %s ma zerowy rozmiar "
 					    "bloków dla %s", part->id,
 					    op->fs);
-					pm_disk_free(&current);
-					pm_disk_free(&final);
-					(void)write_result(plan_path, owner,
-					    0, err);
-					return 6;
+					fail_rc = 6;
+					goto fail;
 				}
 				snprintf(blocksbuf, sizeof blocksbuf, "%llu",
 				    (unsigned long long)blocks);
@@ -2863,10 +4099,8 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 					snprintf(err, errlen,
 					    "FORMAT FAILED (NTFS na %s): zerowa liczba sektorów",
 					    part->id);
-					pm_disk_free(&current);
-					pm_disk_free(&final);
-					(void)write_result(plan_path, owner, 0, err);
-					return 6;
+					fail_rc = 6;
+					goto fail;
 				}
 				/* mkntfs (libntfs-3g) na OpenBSD wymaga urządzenia
 				 * blokowego (/dev/sdXj), a nie surowego (/dev/rsdXj). */
@@ -2874,10 +4108,8 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 				    sizeof blockpath, ferr, sizeof ferr) != 0) {
 					snprintf(err, errlen, "FORMAT FAILED (NTFS na %s): %s",
 					    part->id, ferr);
-					pm_disk_free(&current);
-					pm_disk_free(&final);
-					(void)write_result(plan_path, owner, 0, err);
-					return 6;
+					fail_rc = 6;
+					goto fail;
 				}
 				snprintf(ssbuf, sizeof ssbuf, "%u", ss);
 				snprintf(startbuf, sizeof startbuf, "%llu",
@@ -2910,17 +4142,15 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 				snprintf(err, errlen, "FORMAT FAILED (%s na %s): %s",
 				    op->fs, part->id,
 				    ferr[0] != '\0' ? ferr : "błąd formatera");
-				pm_disk_free(&current);
-				pm_disk_free(&final);
-				(void)write_result(plan_path, owner, 0, err);
-				return 6;
+				fail_rc = 6;
+				goto fail;
 			}
 		} else if (is_ext_fs(part->fs)) {
 			mount_guard.disk = &final; mount_guard.part = part;
 			if (pm_ext_resize_guarded(partpath, part->size, fs_mount_guard, &mount_guard, err, errlen) != 0 ||
 			    verify_ext_super(raw, part, part->fs, part->size / 4096, err, errlen) != 0) {
-				pm_disk_free(&current); pm_disk_free(&final);
-				(void)write_result(plan_path, owner, 0, err); return 6;
+				fail_rc = 6;
+				goto fail;
 			}
 			snprintf(ffs_result, sizeof ffs_result,
 			    "GROW %s (%s): granice i system plików powiększone do %llu B oraz zweryfikowane ponownym odczytem.",
@@ -2928,8 +4158,8 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 		} else if (strcasecmp(part->fs, "NTFS") == 0) {
 			mount_guard.disk = &final; mount_guard.part = part;
 			if (pm_ntfs_resize_guarded(partpath, part->size, fs_mount_guard, &mount_guard, err, errlen) != 0) {
-				pm_disk_free(&current); pm_disk_free(&final);
-				(void)write_result(plan_path, owner, 0, err); return 6;
+				fail_rc = 6;
+				goto fail;
 			}
 			snprintf(ffs_result, sizeof ffs_result,
 			    "GROW %s (NTFS): granice i system plików powiększone do %llu B oraz zweryfikowane ponownym odczytem.",
@@ -2937,8 +4167,8 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 		} else if (pm_fs_is_fat(part->fs)) {
 			mount_guard.disk = &final; mount_guard.part = part;
 			if (pm_fat_resize_guarded(partpath, part->size, fs_mount_guard, &mount_guard, err, errlen) != 0) {
-				pm_disk_free(&current); pm_disk_free(&final);
-				(void)write_result(plan_path, owner, 0, err); return 6;
+				fail_rc = 6;
+				goto fail;
 			}
 			snprintf(ffs_result, sizeof ffs_result,
 			    "GROW %s (%s): granice i system plików powiększone do %llu B oraz zweryfikowane ponownym odczytem.",
@@ -2947,8 +4177,8 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 			uint64_t off = letters[i] == '\0' ? part->start : 0;
 			mount_guard.disk = &final; mount_guard.part = part;
 			if (pm_swap_grow_guarded(partpath, off, part->size, fs_mount_guard, &mount_guard, err, errlen) != 0) {
-				pm_disk_free(&current); pm_disk_free(&final);
-				(void)write_result(plan_path, owner, 0, err); return 6;
+				fail_rc = 6;
+				goto fail;
 			}
 			snprintf(ffs_result, sizeof ffs_result,
 			    "GROW %s (linux-swap): granice i nagłówek swap powiększone do %llu B oraz zweryfikowane ponownym odczytem.",
@@ -2957,8 +4187,8 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 			uint64_t off = letters[i] == '\0' ? part->start : 0;
 			mount_guard.disk = &final; mount_guard.part = part;
 			if (pm_exfat_grow_guarded(partpath, off, part->size, fs_mount_guard, &mount_guard, err, errlen) != 0) {
-				pm_disk_free(&current); pm_disk_free(&final);
-				(void)write_result(plan_path, owner, 0, err); return 6;
+				fail_rc = 6;
+				goto fail;
 			}
 			snprintf(ffs_result, sizeof ffs_result,
 			    "GROW %s (exFAT): granice i system plików powiększone do %llu B oraz zweryfikowane ponownym odczytem.",
@@ -2968,8 +4198,8 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 			mount_guard.disk = &final; mount_guard.part = part;
 			if (pm_external_grow_guarded(partpath, part->fs, part->size, ss, 0,
 			    fs_mount_guard, &mount_guard, err, errlen) != 0) {
-				pm_disk_free(&current); pm_disk_free(&final);
-				(void)write_result(plan_path, owner, 0, err); return 6;
+				fail_rc = 6;
+				goto fail;
 			}
 			snprintf(ffs_result, sizeof ffs_result,
 			    "GROW %s (%s): granice i system plików powiększone do %llu B oraz zweryfikowane ponownym odczytem.",
@@ -2978,16 +4208,16 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 			/* growfs leaves the primary superblock dirty; preen completes it. */
 			mount_guard.disk = &final; mount_guard.part = part;
 			if (fs_mount_guard(&mount_guard, err, errlen) != 0) {
-				pm_disk_free(&current); pm_disk_free(&final);
-				(void)write_result(plan_path, owner, 0, err); return 6;
+				fail_rc = 6;
+				goto fail;
 			}
 			tool_argv[0] = (char *)"/sbin/fsck_ffs";
 			tool_argv[1] = (char *)"-pf";
 			tool_argv[2] = partpath;
 			tool_argv[3] = NULL;
 			if (run_tool_checked(tool_argv, err, errlen) != 0) {
-				pm_disk_free(&current); pm_disk_free(&final);
-				(void)write_result(plan_path, owner, 0, err); return 6;
+				fail_rc = 6;
+				goto fail;
 			}
 			{
 				PmPartition measured = *part;
@@ -3000,8 +4230,8 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 				if (pm_ffs_probe_fd(ffd, &measured) != 0) {
 					if (ffd >= 0) close(ffd);
 					snprintf(err, errlen, "Brak potwierdzonej geometrii FFS przed growfs");
-					pm_disk_free(&current); pm_disk_free(&final);
-					(void)write_result(plan_path, owner, 0, err); return 6;
+					fail_rc = 6;
+					goto fail;
 				}
 				close(ffd);
 				ffs_before = measured.ffs_size_bytes;
@@ -3045,13 +4275,13 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 			tool_argv[2] = partpath;
 			tool_argv[3] = NULL;
 			if (run_tool_checked(tool_argv, err, errlen) != 0) {
-				pm_disk_free(&current); pm_disk_free(&final);
-				(void)write_result(plan_path, owner, 0, err); return 6;
+				fail_rc = 6;
+				goto fail;
 			}
 			tool_argv[1] = (char *)"-fn";
 			if (run_tool_checked(tool_argv, err, errlen) != 0) {
-				pm_disk_free(&current); pm_disk_free(&final);
-				(void)write_result(plan_path, owner, 0, err); return 6;
+				fail_rc = 6;
+				goto fail;
 			}
 		}
 	}
@@ -3059,18 +4289,15 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 	if (has_format)
 		pm_format_progress(PM_FMT_RELOAD, 92);
 	/* Ponowny odczyt i weryfikacja. */
-	if (pm_plan_has_data_move(&dp.plan))
+	if (pm_plan_has_data_move(&dp.plan) ||
+	    pm_plan_has_left_resize(&current, &dp.plan))
 		device_move_progress(PM_MOVE_FINISH, 1, 1, NULL);
 	snprintf(apply_stage, sizeof apply_stage,
 	    "ponowny odczyt i weryfikacja");
 	if (pm_device_load(dp.device, &reloaded, err, errlen) != 0 ||
 	    pm_verify_reload(&final, &reloaded, 1, err, errlen) != 0) {
-		if (reloaded.parts != NULL)
-			pm_disk_free(&reloaded);
-		pm_disk_free(&current);
-		pm_disk_free(&final);
-		(void)write_result(plan_path, owner, 0, err);
-		return 6;
+		fail_rc = 6;
+		goto fail;
 	}
 	if (has_format)
 		snprintf(apply_stage, sizeof apply_stage,
@@ -3088,10 +4315,8 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 			    "FORMAT FAILED: nie znaleziono partycji %s po ponownym odczycie",
 			    dp.plan.ops[i].target_id);
 			pm_disk_free(&reloaded);
-			pm_disk_free(&current);
-			pm_disk_free(&final);
-			(void)write_result(plan_path, owner, 0, err);
-			return 6;
+			fail_rc = 6;
+			goto fail;
 		}
 		if (is_ext_fs(dp.plan.ops[i].fs)) {
 			char verr[384] = "";
@@ -3110,10 +4335,8 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 				    dp.plan.ops[i].fs, part->id,
 				    verr[0] != '\0' ? verr : "błąd weryfikacji superbloku ext");
 				pm_disk_free(&reloaded);
-				pm_disk_free(&current);
-				pm_disk_free(&final);
-				(void)write_result(plan_path, owner, 0, err);
-				return 6;
+				fail_rc = 6;
+				goto fail;
 			}
 		} else {
 			fsdet[0] = '\0';
@@ -3125,10 +4348,8 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 				    part->id, dp.plan.ops[i].fs,
 				    fsdet[0] ? fsdet : "brak");
 				pm_disk_free(&reloaded);
-				pm_disk_free(&current);
-				pm_disk_free(&final);
-				(void)write_result(plan_path, owner, 0, err);
-				return 6;
+				fail_rc = 6;
+				goto fail;
 			}
 			if (strcasecmp(dp.plan.ops[i].fs, "NTFS") == 0) {
 				char nletter = pm_partition_device_letter(part);
@@ -3139,10 +4360,8 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 					snprintf(err, errlen, "FORMAT FAILED (NTFS na %s): %s",
 					    part->id, nerr);
 					pm_disk_free(&reloaded);
-					pm_disk_free(&current);
-					pm_disk_free(&final);
-					(void)write_result(plan_path, owner, 0, err);
-					return 6;
+					fail_rc = 6;
+					goto fail;
 				}
 			}
 		}
@@ -3169,13 +4388,11 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 				snprintf(err, errlen, "RESIZE NTFS: ponowna weryfikacja na %s nie powiodła się (%s)",
 				    part->id, rerr[0] ? rerr : (fsdet[0] ? fsdet : "brak NTFS"));
 				pm_disk_free(&reloaded);
-				pm_disk_free(&current);
-				pm_disk_free(&final);
-				(void)write_result(plan_path, owner, 0, err);
-				return 6;
+				fail_rc = 6;
+				goto fail;
 			}
 		} else if (strcasecmp(part->fs, "ffs") == 0 && part->kind == PM_KIND_LABEL &&
-		    (rop->kind == PM_OP_GROWFS || rop->grow_fs || ffs_shrink_active)) {
+		    (rop->kind == PM_OP_GROWFS || rop->grow_fs || ffs_shrink.active)) {
 			pm_image_probe_fs(raw, part, fsdet, sizeof fsdet);
 			if (!pm_fs_matches(fsdet, "ffs") ||
 			    ((rop->kind == PM_OP_GROWFS || rop->grow_fs) &&
@@ -3183,11 +4400,8 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 			    part->ffs_size_bytes != pm_ffs_grow_size(part, part->size)))) {
 				snprintf(err, errlen, "RESIZE FFS: ponowna weryfikacja na %s nie potwierdziła FFS (wykryto %s)",
 				    part->id, fsdet[0] ? fsdet : "brak");
-				pm_disk_free(&reloaded);
-				pm_disk_free(&current);
-				pm_disk_free(&final);
-				(void)write_result(plan_path, owner, 0, err);
-				return 6;
+				fail_rc = 6;
+				goto fail;
 			}
 		}
 	}
@@ -3211,6 +4425,11 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 			}
 		}
 	}
+	/* Kopię dump usuwamy dopiero po pełnej pozytywnej weryfikacji danych,
+	 * systemu plików oraz granic partycji. */
+	if (ffs_shrink.active)
+		ffs_shrink_cleanup_on_success(&ffs_shrink);
+	apply_partial_note = NULL;
 	pm_disk_free(&reloaded);
 	pm_disk_free(&current);
 	pm_disk_free(&final);
@@ -3225,4 +4444,26 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 	(void)dir;
 	(void)base;
 	return rc;
+
+fail:
+	if (fd >= 0)
+		close(fd);
+	if (ffs_shrink.active) {
+		ffs_shrink_preserve_on_error(&ffs_shrink, NULL, err, err,
+		    errlen);
+		pm_ffs_tree_free(&ffs_shrink.before_snap);
+	}
+	if (live.parts != NULL)
+		pm_disk_free(&live);
+	if (reloaded.parts != NULL)
+		pm_disk_free(&reloaded);
+	if (current.parts != NULL)
+		pm_disk_free(&current);
+	if (final.parts != NULL)
+		pm_disk_free(&final);
+	if (!check_only && started_written)
+		(void)write_result(plan_path, owner, 0, err);
+	(void)dir;
+	(void)base;
+	return fail_rc;
 }

@@ -53,6 +53,19 @@ doas install -d -o root -g wheel -m 755 /usr/local/sbin/openparted
 doas install -o root -g wheel -m 755 bin/mkexfatfs bin/mkudffs bin/mkfs.btrfs bin/mkfs.f2fs bin/mkfs.nilfs2 bin/hformat bin/newfs_hfs bin/newfs_freebsd bin/newfs_netbsd bin/mkfs.xfs /usr/local/sbin/openparted/
 ```
 
-Install only executables that actually exist. Optional grow tools `resize.f2fs`, `growfs_freebsd` and `resize_netbsd` have the same root-owned device directory rule and can be installed from `bin/` after separate review. External ext and NTFS utilities must be installed as their OpenBSD packages and verified at the paths expected by the application (`/usr/local/sbin/mkfs.ext2`, `mkfs.ext3`, `mkfs.ext4`, `mkntfs` or `mkfs.ntfs`, and the corresponding resize tools). Do not interpret installation as proof that all format or device paths work.
+Install only executables that actually exist. To build the BSD resize, `fsck`, and offline migration tools (`resize_netbsd`, `growfs_freebsd`, `fsck_netbsd`, `fsck_freebsd`, `migrate_bsd_ufs`) from `experimental/image-formats/bsd-tools/`, run:
+
+```sh
+sh experimental/image-formats/build-bsd-tools.sh
+```
+
+Then install the reviewed BSD format, check, grow, and shrink binaries into `/usr/local/sbin/openparted` (`root:wheel`, `0755`):
+
+```sh
+doas install -d -o root -g wheel -m 755 /usr/local/sbin/openparted
+doas install -o root -g wheel -m 755 bin/newfs_netbsd bin/newfs_freebsd bin/resize_netbsd bin/growfs_freebsd bin/fsck_netbsd bin/fsck_freebsd bin/migrate_bsd_ufs /usr/local/sbin/openparted/
+```
+
+Optional F2FS grow tool `resize.f2fs` follows the same root-owned device directory rule. External ext and NTFS utilities must be installed as their OpenBSD packages and verified at the paths expected by the application (`/usr/local/sbin/mkfs.ext2`, `mkfs.ext3`, `mkfs.ext4`, `mkntfs` or `mkfs.ntfs`, and the corresponding resize tools). Do not interpret installation as proof that all format or device paths work.
 
 The public source bundle is in `experimental/`. See its README for pinned upstream sources, archive hashes, port patches and build instructions. The exFAT recipe extracts an OpenBSD package executable; its matching upstream source is linked there.

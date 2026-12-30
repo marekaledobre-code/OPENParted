@@ -6,10 +6,9 @@
  * parserami co tryb bezpośredni. Brak uprawnień nie jest obchodzony:
  * klient zwraca błąd, a GUI pokazuje ograniczenie.
  */
+#include "pm_identity.h"
 #include "pm_priv.h"
 #include "pm_types.h"
-
-#include "pm_identity.h"
 
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -23,7 +22,9 @@
 #include <string.h>
 #include <unistd.h>
 
-#define HELPER_OUT_MAX (1024 * 1024)
+#define HELPER_OUT_MAX		(1024 * 1024)
+#define HELPER_TIMEOUT_MS	20000
+#define MAX_LEAF_PARTS		512
 
 int
 pm_priv_helper_path(char *out, size_t outlen)
@@ -34,7 +35,7 @@ pm_priv_helper_path(char *out, size_t outlen)
 	 * potem lokalna kopia z katalogu projektu. Odwrotna kolejność
 	 * powodowałaby, że setgid-owa instalacja nigdy nie zostałaby użyta.
 	 */
-	const char *paths[] = {
+	static const char *const paths[] = {
 		"/usr/local/libexec/openbsd-partition-manager/pm-priv-helper",
 		"/usr/local/libexec/pm-priv-helper",
 		"bin/pm-priv-helper",
@@ -42,12 +43,12 @@ pm_priv_helper_path(char *out, size_t outlen)
 	size_t i;
 
 	if (env != NULL && env[0] != '\0' && access(env, X_OK) == 0) {
-		snprintf(out, outlen, "%s", env);
+		strlcpy(out, env, outlen);
 		return 0;
 	}
 	for (i = 0; i < sizeof paths / sizeof paths[0]; i++) {
 		if (access(paths[i], X_OK) == 0) {
-			snprintf(out, outlen, "%s", paths[i]);
+			strlcpy(out, paths[i], outlen);
 			return 0;
 		}
 	}
@@ -58,18 +59,16 @@ static int
 run_helper(const char *helper, const char *device, char *out, size_t outlen,
     int *exit_status)
 {
-	int pipefd[2];
+	int pipefd[2], status, timed_out = 0;
 	pid_t pid;
 	size_t used = 0;
-	int status, timed_out = 0;
 	char *argv[4];
 
 	*exit_status = -1;
 	out[0] = '\0';
 	if (pipe2(pipefd, O_CLOEXEC) != 0)
 		return -1;
-	pid = fork();
-	if (pid < 0) {
+	if ((pid = fork()) < 0) {
 		close(pipefd[0]);
 		close(pipefd[1]);
 		return -1;
@@ -87,13 +86,10 @@ run_helper(const char *helper, const char *device, char *out, size_t outlen,
 	}
 	close(pipefd[1]);
 	for (;;) {
-		struct pollfd pfd;
-		int pr;
+		struct pollfd pfd = { pipefd[0], POLLIN, 0 };
+		int pr = poll(&pfd, 1, HELPER_TIMEOUT_MS);
 		ssize_t n;
 
-		pfd.fd = pipefd[0];
-		pfd.events = POLLIN;
-		pr = poll(&pfd, 1, 20000);
 		if (pr <= 0) {
 			timed_out = pr == 0;
 			break;
@@ -118,45 +114,72 @@ run_helper(const char *helper, const char *device, char *out, size_t outlen,
 	return 0;
 }
 
-/* Wycina sekcję pomiędzy markerem a następnym "@@" (bez samego markera). */
-static char *
-extract_section(const char *buf, const char *marker)
+/* Zwraca początek treści sekcji po znaczniku bez kopiowania i alokacji. */
+static const char *
+section_body(const char *buf, const char *marker)
 {
-	const char *p, *end;
-	char *out;
-	size_t len;
+	const char *p;
 
-	p = strstr(buf, marker);
-	if (p == NULL)
+	if (buf == NULL || (p = strstr(buf, marker)) == NULL)
 		return NULL;
 	p += strlen(marker);
 	while (*p == '\n' || *p == '\r')
 		p++;
+	return p;
+}
+
+static int
+next_section_line(const char **cursor, char *buf, size_t buflen)
+{
+	const char *p = *cursor, *nl;
+	size_t len;
+
+	if (p == NULL || *p == '\0' || (p[0] == '@' && p[1] == '@'))
+		return 0;
+	nl = strchr(p, '\n');
+	len = nl != NULL ? (size_t)(nl - p) : strlen(p);
+	*cursor = nl != NULL ? nl + 1 : p + len;
+	if (len >= buflen)
+		len = buflen - 1;
+	memcpy(buf, p, len);
+	buf[len] = '\0';
+	return 1;
+}
+
+static int
+parse_tool_section(char *p,
+    int (*parser)(const char *, PmDisk *, char *, size_t),
+    PmDisk *disk, char *err, size_t errlen)
+{
+	char *end;
+	int rc;
+
+	if (p[0] == '@' && p[1] == '@')
+		return parser("", disk, err, errlen);
 	end = strstr(p, "\n@@");
-	if (end == NULL)
-		end = p + strlen(p);
-	len = (size_t)(end - p);
-	out = calloc(1, len + 1);
-	if (out == NULL)
-		return NULL;
-	memcpy(out, p, len);
-	return out;
+	if (end != NULL)
+		*end = '\0';
+	rc = parser(p, disk, err, errlen);
+	if (end != NULL)
+		*end = '\n';
+	return rc;
 }
 
 static void
-apply_ext_probe(PmPartition *parts, size_t count, uint64_t start, uint64_t size,
-    const char *fs, int ready)
+collect_leaves(PmPartition *parts, size_t count, PmPartition **out,
+    size_t *out_count, size_t max)
 {
 	size_t i;
+
 	for (i = 0; i < count; i++) {
 		PmPartition *p = &parts[i];
-		if (!p->has_label && p->child_count == 0 && p->start_known && p->size_known &&
-		    p->start == start && p->size == size) {
-			snprintf(p->fs, sizeof p->fs, "%s", fs);
-			p->fs_confirmed = 1;
-			p->ext_resize_ready = ready;
-		}
-		if (p->child_count) apply_ext_probe(p->children, p->child_count, start, size, fs, ready);
+
+		if (!p->has_label && p->child_count == 0 && p->start_known &&
+		    p->size_known && *out_count < max)
+			out[(*out_count)++] = p;
+		if (p->child_count != 0)
+			collect_leaves(p->children, p->child_count, out,
+			    out_count, max);
 	}
 }
 
@@ -164,9 +187,10 @@ static int
 valid_fs_probe_token(const char *fs)
 {
 	static const char *const allowed[] = {
-		"NTFS", "FAT", "FAT12", "FAT16", "FAT32", "ffs", "ffs1", "ffs2", "ext2", "ext3", "ext4",
-		"cd9660", "xfs", "apfs", "hfsplus", "btrfs",
-		"linux-swap", "exFAT", "hfs", "udf", "nilfs2", "f2fs", "none"
+		"NTFS", "FAT", "FAT12", "FAT16", "FAT32", "ffs", "ffs1",
+		"ffs2", "ext2", "ext3", "ext4", "cd9660", "xfs", "apfs",
+		"hfsplus", "btrfs", "linux-swap", "exFAT", "hfs", "udf",
+		"nilfs2", "f2fs", "none"
 	};
 	size_t i;
 
@@ -177,92 +201,158 @@ valid_fs_probe_token(const char *fs)
 	return 0;
 }
 
-static void
-apply_fs_probe(PmPartition *parts, size_t count, uint64_t start, uint64_t size,
-    const char *fs, uint64_t ffs_size, uint64_t ffs_group)
+static const char *
+resolve_ffs_id(const PmPartition *p, const char *fs, uint64_t size,
+    uint64_t ffs_size)
 {
-	size_t i;
+	const char *def = pm_type_default_fs(p->type);
 
-	for (i = 0; i < count; i++) {
-		PmPartition *p = &parts[i];
+	if (def == NULL || def[0] == '\0') {
+		const PmPartitionType *pt = pm_type_by_guid(p->type_guid);
 
-		if (!p->has_label && p->child_count == 0 && p->start_known &&
-		    p->size_known && p->start == start && p->size == size &&
-		    (strcasecmp(p->fs, "swap") != 0 || strcmp(fs, "linux-swap") == 0)) {
-			const char *id = fs;
+		if (pt == NULL && p->mbr_type != 0)
+			pt = pm_type_by_mbr(p->mbr_type);
+		if (pt != NULL)
+			def = pt->default_fs;
+	}
+	if (!pm_fs_foreign_ufs(def))
+		return "ffs";
+	if (fs[3] != '\0' && ffs_size > 0 && ffs_size <= size)
+		return def[0] == 'u' ?
+		    (fs[3] == '1' ? "ufs1" : "ufs2") :
+		    (fs[3] == '1' ? "ffsv1" : "ffsv2");
+	return "none";
+}
 
-			if (!strncmp(fs, "ffs", 3)) {
-				const char *def = pm_type_default_fs(p->type);
-				if (def == NULL || def[0] == '\0') {
-					const PmPartitionType *pt = pm_type_by_guid(p->type_guid);
-					if (pt == NULL && p->mbr_type != 0)
-						pt = pm_type_by_mbr(p->mbr_type);
-					if (pt != NULL)
-						def = pt->default_fs;
-				}
-				id = "ffs";
-				if (pm_fs_foreign_ufs(def)) {
-					id = "none";
-					if (fs[3] && ffs_size == size)
-						id = def[0] == 'u' ?
-						    (fs[3] == '1' ? "ufs1" : "ufs2") :
-						    (fs[3] == '1' ? "ffsv1" : "ffsv2");
-				}
+static void
+apply_probes(const char *output, const char *marker, PmDisk *disk, int is_ext)
+{
+	const char *cur = section_body(output, marker);
+	PmPartition *leaves[MAX_LEAF_PARTS];
+	size_t nleaves = 0, i;
+	char line[256];
+
+	if (cur == NULL || *cur == '\0' || (cur[0] == '@' && cur[1] == '@'))
+		return;
+	collect_leaves(disk->parts, disk->part_count, leaves, &nleaves,
+	    MAX_LEAF_PARTS);
+	while (next_section_line(&cur, line, sizeof line)) {
+		unsigned long long start, size, ffs_size = 0, ffs_group = 0;
+		char fs[16], extra;
+		int ready = 0;
+
+		if (is_ext) {
+			if (sscanf(line, "%llu %llu %15s %d %c", &start, &size,
+			    fs, &ready, &extra) != 4 ||
+			    (strcmp(fs, "ext2") != 0 &&
+			    strcmp(fs, "ext3") != 0 &&
+			    strcmp(fs, "ext4") != 0) ||
+			    (ready != 0 && ready != 1))
+				continue;
+		} else {
+			int n = sscanf(line, "%llu %llu %15s %llu %llu %c",
+			    &start, &size, fs, &ffs_size, &ffs_group, &extra);
+
+			if ((n != 3 && n != 5) || !valid_fs_probe_token(fs))
+				continue;
+		}
+		for (i = 0; i < nleaves; i++) {
+			PmPartition *pt = leaves[i];
+			const char *id;
+
+			if (pt->start != start || pt->size != size)
+				continue;
+			if (is_ext) {
+				strlcpy(pt->fs, fs, sizeof pt->fs);
+				pt->fs_confirmed = 1;
+				pt->ext_resize_ready = ready;
+				continue;
 			}
+			if (strcasecmp(pt->fs, "swap") == 0 &&
+			    strcmp(fs, "linux-swap") != 0)
+				continue;
+			id = strncmp(fs, "ffs", 3) == 0 ?
+			    resolve_ffs_id(pt, fs, size, ffs_size) : fs;
 			if (strcmp(id, "none") == 0) {
-				p->fs_confirmed = 0;
+				pt->fs_confirmed = 0;
 			} else {
-				snprintf(p->fs, sizeof p->fs, "%s", id);
-				p->fs_confirmed = 1;
-				if (strcmp(id, "ffs") == 0 && ffs_size <= size &&
-				    ffs_size > 0 && ffs_group > 0 && ffs_group <= INT64_MAX) {
-					p->ffs_size_bytes = ffs_size;
-					p->ffs_group_bytes = ffs_group;
+				strlcpy(pt->fs, id, sizeof pt->fs);
+				pt->fs_confirmed = 1;
+				if (strcmp(id, "ffs") == 0 && ffs_size > 0 &&
+				    ffs_size <= size && ffs_group > 0 &&
+				    ffs_group <= INT64_MAX) {
+					pt->ffs_size_bytes = ffs_size;
+					pt->ffs_group_bytes = ffs_group;
 				}
 			}
 		}
-		if (p->child_count)
-			apply_fs_probe(p->children, p->child_count, start, size, fs, ffs_size, ffs_group);
 	}
 }
 
 static void
 parse_fs_probes(const char *output, PmDisk *disk)
 {
-	char *section = extract_section(output, "@@FS@@"), *next, *line;
-
-	if (section == NULL)
-		return;
-	next = section;
-	while ((line = strsep(&next, "\n")) != NULL) {
-		unsigned long long start, size, ffs_size = 0, ffs_group = 0;
-		char fs[16], extra;
-		int n = sscanf(line, "%llu %llu %15s %llu %llu %c", &start, &size,
-		    fs, &ffs_size, &ffs_group, &extra);
-
-		if ((n != 3 && n != 5) || !valid_fs_probe_token(fs))
-			continue;
-		apply_fs_probe(disk->parts, disk->part_count, start, size, fs, ffs_size, ffs_group);
-	}
-	free(section);
+	apply_probes(output, "@@FS@@", disk, 0);
 }
 
 static void
 parse_ext_probes(const char *output, PmDisk *disk)
 {
-	char *section = extract_section(output, "@@EXT@@"), *next, *line;
-	if (section == NULL) return; /* Old helpers are compatible, fail closed for ext shrink. */
-	next = section;
-	while ((line = strsep(&next, "\n")) != NULL) {
-		unsigned long long start, size;
-		char fs[16], extra;
-		int ready;
-		if (sscanf(line, "%llu %llu %15s %d %c", &start, &size, fs, &ready, &extra) != 4 ||
-		    (strcmp(fs, "ext2") && strcmp(fs, "ext3") && strcmp(fs, "ext4")) ||
-		    (ready != 0 && ready != 1)) continue;
-		apply_ext_probe(disk->parts, disk->part_count, start, size, fs, ready);
+	/* Old helpers are compatible, fail closed for ext shrink. */
+	apply_probes(output, "@@EXT@@", disk, 1);
+}
+
+static void
+parse_ebr_section(const char *output, PmDisk *disk)
+{
+	const char *cur = section_body(output, "@@EBR@@");
+	uint32_t ess = disk->sector_size != 0 ? disk->sector_size : 512;
+	int cleared_slot[4] = { 0, 0, 0, 0 };
+	char line[256];
+
+	while (next_section_line(&cur, line, sizeof line)) {
+		int slot, log_idx;
+		unsigned int mtype;
+		unsigned long long start_s, size_s;
+		size_t pi;
+
+		if (sscanf(line, "%d %d %u %llu %llu", &slot, &log_idx, &mtype,
+		    &start_s, &size_s) != 5 ||
+		    slot < 0 || slot > 3 || log_idx < 4 || size_s == 0)
+			continue;
+		for (pi = 0; pi < disk->part_count; pi++) {
+			PmPartition *ext = &disk->parts[pi], *lp;
+
+			if (!pm_is_mbr_extended(ext) ||
+			    ext->index != (uint64_t)slot)
+				continue;
+			if (!cleared_slot[slot]) {
+				size_t ci;
+
+				for (ci = 0; ci < ext->child_count; ci++) {
+					free(ext->children[ci].children);
+					ext->children[ci].children = NULL;
+				}
+				ext->child_count = 0;
+				cleared_slot[slot] = 1;
+			}
+			lp = pm_part_add_child(ext, PM_KIND_LOGICAL);
+			if (lp != NULL) {
+				snprintf(lp->id, sizeof lp->id, "MBR %d",
+				    log_idx);
+				pm_mbr_type_name(mtype, lp->type,
+				    sizeof lp->type);
+				lp->mbr_type = mtype;
+				lp->index = (uint64_t)log_idx;
+				lp->sector_size = ess;
+				lp->start = (uint64_t)start_s * ess;
+				lp->size = (uint64_t)size_s * ess;
+				lp->start_known = 1;
+				lp->size_known = 1;
+			}
+			break;
+		}
 	}
-	free(section);
 }
 
 static int
@@ -281,15 +371,71 @@ status_value(const char *buf, const char *key)
 	return (int)v;
 }
 
+static void
+parse_identity(const char *out, PmDisk *disk)
+{
+	const char *ip = strstr(out, "identity=");
+	const char *sp;
+	char idbuf[PM_IDENTITY_LEN];
+	size_t k = 0;
+
+	if (ip == NULL)
+		return;
+	ip += 9;
+	while (k + 1 < sizeof idbuf && ip[k] != '\n' && ip[k] != '\r' &&
+	    ip[k] != '\0') {
+		idbuf[k] = ip[k];
+		k++;
+	}
+	idbuf[k] = '\0';
+	if (!pm_identity_valid(idbuf))
+		return;
+	strlcpy(disk->identity, idbuf, sizeof disk->identity);
+	sp = strstr(out, "identity_source=");
+	strlcpy(disk->identity_source,
+	    (sp != NULL && strncmp(sp, "identity_source=raw", 19) == 0) ?
+	    PM_IDENTITY_SRC_RAW : PM_IDENTITY_SRC_MODEL,
+	    sizeof disk->identity_source);
+}
+
+static void
+format_helper_error(const char *out, const char *device, int status,
+    char *err, size_t errlen)
+{
+	const char *p = section_body(out, "@@DISKLABEL@@");
+	char line[200];
+	size_t n = 0;
+
+	/*
+	 * Nie pokazuj surowych znaczników protokołu. Wybierz pierwszą linię
+	 * komunikatu narzędzia i utnij wszystko od "@@".
+	 */
+	line[0] = '\0';
+	if (p != NULL) {
+		while (*p == '\n' || *p == '\r' || *p == ' ' || *p == '\t')
+			p++;
+		while (*p != '\0' && *p != '\n' && *p != '\r' &&
+		    n + 1 < sizeof line) {
+			if (p[0] == '@' && p[1] == '@')
+				break;
+			line[n++] = *p++;
+		}
+		line[n] = '\0';
+	}
+	if (line[0] == '\0')
+		snprintf(line, sizeof line, "brak szczegółów (kod %d)", status);
+	snprintf(err, errlen,
+	    "Pomocnik nie ma uprawnień do odczytu %s (kod %d): %s",
+	    device, status, line);
+}
+
 int
 pm_priv_read(const char *device, PmDisk *disk, char *err, size_t errlen)
 {
-	char helper[512];
-	char *out, *dl = NULL, *fd_out = NULL;
+	char helper[512], perr[256];
+	char *out, *dl, *fd_out;
 	PmDisk tmp;
-	int status = -1;
-	int dl_rc = -1, fd_rc = -1;
-	char perr[256];
+	int status = -1, dl_st, fd_st, dl_rc, fd_rc, full_ok;
 
 	if (device == NULL || disk == NULL)
 		return -1;
@@ -299,62 +445,29 @@ pm_priv_read(const char *device, PmDisk *disk, char *err, size_t errlen)
 		    "wykonania)");
 		return -1;
 	}
-	out = calloc(1, HELPER_OUT_MAX);
+	out = malloc(HELPER_OUT_MAX);
 	if (out == NULL) {
 		snprintf(err, errlen, "Brak pamięci");
 		return -1;
 	}
+	memset(&tmp, 0, sizeof tmp);
 	if (run_helper(helper, device, out, HELPER_OUT_MAX, &status) != 0) {
 		snprintf(err, errlen, "Pomocnik nie odpowiedział");
-		free(out);
-		return -1;
+		goto fail;
 	}
 	if (strncmp(out, "PM_PRIV_HELPER 1", 16) != 0) {
 		snprintf(err, errlen, "Nieprawidłowa odpowiedź pomocnika");
-		free(out);
-		return -1;
+		goto fail;
 	}
 	if (status != 0) {
-		char line[200];
-		const char *p;
-		size_t n = 0;
-
-		/*
-		 * Nie pokazuj surowych znaczników protokołu. Wybierz pierwszą
-		 * linię komunikatu narzędzia i utnij wszystko od "@@".
-		 */
-		line[0] = '\0';
-		p = strstr(out, "@@DISKLABEL@@");
-		if (p != NULL) {
-			p += strlen("@@DISKLABEL@@");
-			while (*p == '\n' || *p == '\r' || *p == ' ' ||
-			    *p == '\t')
-				p++;
-			while (*p != '\0' && *p != '\n' && *p != '\r' &&
-			    n + 1 < sizeof line) {
-				if (p[0] == '@' && p[1] == '@')
-					break;
-				line[n++] = *p++;
-			}
-			line[n] = '\0';
-		}
-		if (line[0] == '\0')
-			snprintf(line, sizeof line,
-			    "brak szczegółów (kod %d)", status);
-		snprintf(err, errlen,
-		    "Pomocnik nie ma uprawnień do odczytu %s (kod %d): %s",
-		    device, status, line);
-		free(out);
-		return -1;
+		format_helper_error(out, device, status, err, errlen);
+		goto fail;
 	}
-	dl = extract_section(out, "@@DISKLABEL@@");
-	fd_out = extract_section(out, "@@FDISK@@");
+	dl = (char *)section_body(out, "@@DISKLABEL@@");
+	fd_out = (char *)section_body(out, "@@FDISK@@");
 	if (dl == NULL || fd_out == NULL) {
 		snprintf(err, errlen, "Pomocnik zwrócił niepełne sekcje");
-		free(out);
-		free(dl);
-		free(fd_out);
-		return -1;
+		goto fail;
 	}
 
 	/* Parsujemy do kopii metadanych bez starych partycji. */
@@ -363,139 +476,50 @@ pm_priv_read(const char *device, PmDisk *disk, char *err, size_t errlen)
 	tmp.part_count = tmp.part_cap = 0;
 	tmp.has_disklabel = 0;
 	tmp.scheme = PM_SCHEME_NONE;
-	fd_rc = pm_parse_fdisk(fd_out, &tmp, perr, sizeof perr);
-	{
-		char *ebr_sec = extract_section(out, "@@EBR@@");
-		if (ebr_sec != NULL) {
-			char *next = ebr_sec, *line;
-			uint32_t ess = tmp.sector_size != 0 ? tmp.sector_size : 512;
-			int cleared_slot[4] = { 0, 0, 0, 0 };
-			while ((line = strsep(&next, "\n")) != NULL) {
-				int slot, log_idx;
-				unsigned int mtype;
-				unsigned long long start_s, size_s;
-				size_t pi;
-				if (sscanf(line, "%d %d %u %llu %llu", &slot, &log_idx,
-				    &mtype, &start_s, &size_s) != 5 ||
-				    slot < 0 || slot > 3 || log_idx < 4 || size_s == 0)
-					continue;
-				for (pi = 0; pi < tmp.part_count; pi++) {
-					if (pm_is_mbr_extended(&tmp.parts[pi]) &&
-					    tmp.parts[pi].index == (uint64_t)slot) {
-						PmPartition *lp;
-						if (!cleared_slot[slot]) {
-							size_t ci;
-							for (ci = 0; ci < tmp.parts[pi].child_count; ci++) {
-								free(tmp.parts[pi].children[ci].children);
-								tmp.parts[pi].children[ci].children = NULL;
-							}
-							tmp.parts[pi].child_count = 0;
-							cleared_slot[slot] = 1;
-						}
-						lp = pm_part_add_child(&tmp.parts[pi], PM_KIND_LOGICAL);
-						if (lp != NULL) {
-							snprintf(lp->id, sizeof lp->id, "MBR %d", log_idx);
-							pm_mbr_type_name(mtype, lp->type, sizeof lp->type);
-							lp->mbr_type = mtype;
-							lp->index = (uint64_t)log_idx;
-							lp->sector_size = ess;
-							lp->start = (uint64_t)start_s * ess;
-							lp->size = (uint64_t)size_s * ess;
-							lp->start_known = 1;
-							lp->size_known = 1;
-						}
-						break;
-					}
-				}
-			}
-			free(ebr_sec);
-		}
-	}
-	dl_rc = pm_parse_disklabel(dl, &tmp, perr, sizeof perr);
+
+	fd_rc = parse_tool_section(fd_out, pm_parse_fdisk, &tmp, perr,
+	    sizeof perr);
+	parse_ebr_section(out, &tmp);
+	dl_rc = parse_tool_section(dl, pm_parse_disklabel, &tmp, perr,
+	    sizeof perr);
 	if (fd_rc < 0 && dl_rc < 0) {
 		snprintf(err, errlen,
 		    "Pomocnik odczytał dane, ale nie udało się ich rozpoznać");
-		free(out);
-		free(dl);
-		free(fd_out);
-		return -1;
+		goto fail;
 	}
 	(void)pm_attach_disklabel(&tmp);
 	parse_fs_probes(out, &tmp);
 	parse_ext_probes(out, &tmp);
 	if (strstr(out, "@@EXT@@") == NULL)
-		snprintf(tmp.note, sizeof tmp.note,
-		    "Pomocnik nie udostępnia metadanych EXT; zainstaluj pomocnik "
-		    "z tego samego wydania OPENParted.");
+		strlcpy(tmp.note,
+		    "Pomocnik nie udostępnia metadanych EXT; zainstaluj "
+		    "pomocnik z tego samego wydania OPENParted.",
+		    sizeof tmp.note);
 	if (pm_disk_validate(&tmp, perr, sizeof perr) != 0) {
 		snprintf(err, errlen, "Model z pomocnika niespójny: %s", perr);
-		pm_disk_free(&tmp);
-		free(out);
-		free(dl);
-		free(fd_out);
-		return -1;
+		goto fail;
 	}
-	{
-		int dl_st = status_value(out, "disklabel_status=");
-		int fd_st = status_value(out, "fdisk_status=");
-		int full_ok = (dl_st == 0 && fd_st == 0 &&
-		    dl_rc >= 0 && fd_rc >= 0);
 
-		/*
-		 * Tozsamosc nosnika z nowego pomocnika (K-02). Stary
-		 * pomocnik jej nie zwraca; wtedy pozostaje tozsamosc
-		 * modelowa, ktora wykrywanie uzupelnia osobno.
-		 */
-		{
-			const char *ip = strstr(out, "identity=");
-			const char *sp = strstr(out,
-			    "identity_source=");
-
-			if (ip != NULL && strncmp(ip, "identity=", 9) == 0) {
-				char idbuf[PM_IDENTITY_LEN];
-				size_t k = 0;
-
-				ip += 9;
-				while (k + 1 < sizeof idbuf &&
-				    ip[k] != '\n' && ip[k] != '\r' &&
-				    ip[k] != '\0') {
-					idbuf[k] = ip[k];
-					k++;
-				}
-				idbuf[k] = '\0';
-				if (pm_identity_valid(idbuf)) {
-					snprintf(tmp.identity,
-					    sizeof tmp.identity, "%s", idbuf);
-					snprintf(tmp.identity_source,
-					    sizeof tmp.identity_source,
-					    "%s",
-					    (sp != NULL &&
-					    strncmp(sp, "identity_source=raw", 19)
-					    == 0) ? PM_IDENTITY_SRC_RAW :
-					    PM_IDENTITY_SRC_MODEL);
-				}
-			}
-		}
-		pm_disk_free(disk);
-		*disk = tmp;
-		disk->write_allowed = full_ok ? 1 : 0;
-		if (full_ok) {
-			size_t used = strlen(disk->note);
-			snprintf(disk->note + used, sizeof disk->note - used,
-			    "%sOdczyt pełnej tablicy przez pm-priv-helper; "
-			    "zapis wymaga doas i osobnego backendu.",
-			    used ? " " : "");
-		} else {
-			snprintf(disk->note + strlen(disk->note),
-			    sizeof disk->note - strlen(disk->note),
-			    "%s%s",
-			    disk->note[0] != '\0' ? " " : "",
-			    "Odczyt częściowy przez pm-priv-helper — disklabel_status/"
-			    "fdisk_status niezerowy; zapis zablokowany.");
-		}
-	}
+	dl_st = status_value(out, "disklabel_status=");
+	fd_st = status_value(out, "fdisk_status=");
+	full_ok = (dl_st == 0 && fd_st == 0 && dl_rc >= 0 && fd_rc >= 0);
+	parse_identity(out, &tmp);
+	pm_disk_free(disk);
+	*disk = tmp;
+	disk->write_allowed = full_ok ? 1 : 0;
+	if (disk->note[0] != '\0')
+		strlcat(disk->note, " ", sizeof disk->note);
+	strlcat(disk->note, full_ok ?
+	    "Odczyt pełnej tablicy przez pm-priv-helper; "
+	    "zapis wymaga doas i osobnego backendu." :
+	    "Odczyt częściowy przez pm-priv-helper — disklabel_status/"
+	    "fdisk_status niezerowy; zapis zablokowany.",
+	    sizeof disk->note);
 	free(out);
-	free(dl);
-	free(fd_out);
 	return 0;
+
+fail:
+	pm_disk_free(&tmp);
+	free(out);
+	return -1;
 }
