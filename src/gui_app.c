@@ -4873,77 +4873,63 @@ static void
 pick_default_ffs_backup_dir(const PmDisk *disk, const PmPartition *part,
     char *out, size_t outlen)
 {
-	const char *home = getenv("HOME");
-	const char *cands[2];
-	size_t nc = 0, i;
-	uint64_t best_avail = 0;
-	int best_separate = 0;
-	char best[PM_TEXT_LEN] = "";
-
-	if (home != NULL && home[0] == '/')
-		cands[nc++] = home;
-	cands[nc++] = "/var/tmp";
-	for (i = 0; i < nc; i++) {
-		uint64_t avail = 0;
-		int same_disk = 0, separate;
-		char err[128];
-
-		if (access(cands[i], W_OK | X_OK) != 0)
-			continue;
-		{
-			struct statfs sfs;
-			char bdisk[PM_NAME_LEN], blet[4];
-
-			if (pm_backup_dir_validate(cands[i], disk, part, &avail,
-			    err, sizeof err) != 0)
-				continue;
-			if (statfs(cands[i], &sfs) != 0 ||
-			    strcasecmp(sfs.f_fstypename, "mfs") == 0 ||
-			    strcasecmp(sfs.f_fstypename, "tmpfs") == 0)
-				continue;
-			if (disk != NULL && disk->name[0] != '\0' &&
-			    strncmp(sfs.f_mntfromname, "/dev/", 5) == 0 &&
-			    pm_dev_to_disk(sfs.f_mntfromname, bdisk,
-			    sizeof bdisk, blet, sizeof blet) == 0 &&
-			    strcmp(bdisk, disk->name) == 0)
-				same_disk = 1;
-		}
-		separate = !same_disk;
-		if (best[0] == '\0' || (separate && !best_separate) ||
-		    (separate == best_separate && avail > best_avail)) {
-			best_avail = avail;
-			best_separate = separate;
-			snprintf(best, sizeof best, "%s", cands[i]);
-		}
-	}
-	snprintf(out, outlen, "%s", best[0] != '\0' ? best : "/var/tmp");
+	(void)pm_backup_dir_pick_default(disk, part, 0, out, outlen);
 }
 
 static void
 resize_update_backup_info(struct ResizeCtx *ctx)
 {
+	struct statfs sfs;
 	const char *dir;
 	uint64_t avail = 0;
-	char err[256] = "", human[32], msg[320];
+	int separate_disk = 0;
+	char resolved[PATH_MAX], bdisk[PM_NAME_LEN], blet[4];
+	char err[320] = "", human[32], msg[384];
 
 	if (ctx->bdir_entry == NULL || ctx->bdir_info == NULL)
 		return;
 	dir = gtk_entry_get_text(GTK_ENTRY(ctx->bdir_entry));
+	if (dir == NULL || dir[0] == '\0') {
+		gtk_label_set_text(GTK_LABEL(ctx->bdir_info),
+		    pm_tr("Brak bezpiecznego katalogu domyślnego — wybierz "
+		    "trwały katalog poza /tmp, /var/tmp i zmniejszanym "
+		    "systemem plików (najlepiej na osobnym dysku)."));
+		return;
+	}
 	if (pm_backup_dir_validate(dir, ctx->disk, ctx->part, &avail,
 	    err, sizeof err) != 0) {
+		pm_tr_buffer(err, sizeof err);
 		gtk_label_set_text(GTK_LABEL(ctx->bdir_info), err);
 		return;
 	}
-	if (access(dir, W_OK | X_OK) != 0) {
+	if (realpath(dir, resolved) == NULL)
+		strlcpy(resolved, dir, sizeof resolved);
+	if (access(resolved, W_OK | X_OK) != 0) {
 		snprintf(msg, sizeof msg,
 		    "Brak uprawnień zapisu dla użytkownika w %s (backend użyje root, sprawdź katalog).",
 		    dir);
+		pm_tr_buffer(msg, sizeof msg);
 		gtk_label_set_text(GTK_LABEL(ctx->bdir_info), msg);
 		return;
 	}
+	if (statfs(resolved, &sfs) == 0 &&
+	    strncmp(sfs.f_mntfromname, "/dev/", 5) == 0 &&
+	    pm_dev_to_disk(sfs.f_mntfromname, bdisk, sizeof bdisk, blet,
+	    sizeof blet) == 0 && ctx->disk != NULL &&
+	    ctx->disk->name[0] != '\0') {
+		if (strcmp(bdisk, ctx->disk->name) != 0 &&
+		    strncmp(bdisk, "vnd", 3) != 0 &&
+		    strncmp(bdisk, "svnd", 4) != 0 &&
+		    strncmp(bdisk, "rd", 2) != 0)
+			separate_disk = 1;
+	}
 	pm_human_iec(avail, human, sizeof human);
-	snprintf(msg, sizeof msg, "Dostępne miejsce w %s: %s (poza zmniejszaną partycją)",
+	snprintf(msg, sizeof msg,
+	    separate_disk ?
+	    "Dostępne miejsce w %s: %s (osobny dysk — zalecane)" :
+	    "Dostępne miejsce w %s: %s (ten sam dysk — zalecany osobny dysk fizyczny)",
 	    dir, human);
+	pm_tr_buffer(msg, sizeof msg);
 	gtk_label_set_text(GTK_LABEL(ctx->bdir_info), msg);
 }
 
@@ -5492,6 +5478,8 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 		gtk_label_set_xalign(GTK_LABEL(ctx.bdir_label), 0.0f);
 		ctx.bdir_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
 		ctx.bdir_entry = gtk_entry_new();
+		gtk_entry_set_placeholder_text(GTK_ENTRY(ctx.bdir_entry),
+		    pm_tr("Wybierz trwały katalog poza /tmp i /var/tmp…"));
 		gtk_entry_set_text(GTK_ENTRY(ctx.bdir_entry), def_bdir);
 		gtk_widget_set_hexpand(ctx.bdir_entry, TRUE);
 		browse_btn = gtk_button_new_with_label("Wybierz…");
@@ -5507,6 +5495,7 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 		    G_CALLBACK(resize_bdir_changed), &ctx);
 		g_signal_connect(browse_btn, "clicked",
 		    G_CALLBACK(resize_bdir_browse), &ctx);
+		resize_update_backup_info(&ctx);
 	}
 	ctx.warning = gtk_label_new("");
 	gtk_label_set_line_wrap(GTK_LABEL(ctx.warning), TRUE);

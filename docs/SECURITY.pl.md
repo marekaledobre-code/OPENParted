@@ -40,7 +40,7 @@ Przed pierwszym zapisem `pm-device-backend`:
 
 - **Potwierdzona detekcja FS (W-03):** typy ext2/3/4, NTFS, FAT, FFS/UFS i inne są potwierdzane z superbloku/BPB; wpisy niepotwierdzone (`ext2/3/4?`, `NTFS?`) blokują zmniejszanie.
 - **OpenBSD FFS SHRINK — odzyskiwanie i integralność:**
-  - Odrzuca `/tmp`, `/tmp/*`, pustą ścieżkę oraz ulotne FS (`mfs`, `tmpfs`); wymaga trwałego katalogu poza modyfikowanym FS (preferowany osobny fizyczny dysk) i odpowiedniego miejsca przed zmianami destrukcyjnymi.
+  - Rozwiązuje kanoniczną ścieżkę (`realpath(3)`) i odrzuca pustą ścieżkę, `/tmp`, `/tmp/*`, `/var/tmp`, `/var/tmp/*` (w OpenBSD 8.0 `/var/tmp -> ../tmp`, czyszczone przy starcie przez `/etc/rc` i okresowo przez `/etc/daily`), dowiązania prowadzące do `/tmp` lub `/var/tmp`, katalogi bez uprawnień zapisu lub `MNT_RDONLY`, ulotne/pseudosystemy plików (`mfs`, `tmpfs`, `procfs`, `kernfs`, `fdesc`, `cd9660`) oraz zmniejszany system plików (`f_mntonname`, `f_mntfromname`, `st_dev`/`st_rdev`); preferuje osobny fizyczny dysk i nigdy nie wykonuje cichego fallbacku do `/tmp` ani `/var/tmp`.
   - Wykonuje migawkę RO drzewa (SHA-256 plików + hierarchia, uprawnienia, UID/GID, flagi BSD `st_flags`, symlinki, hardlinki, mtime, węzły specjalne), tworzy `backup.dump` z `fsync()`, weryfikuje go przez pełny odczyt SHA-256 i `restore -t` oraz zapisuje `backup.info`.
   - Uruchamia `restore -r` **bez `-y`** i sprawdza wyjście pod kątem ostrzeżeń o błędach odczytu nawet przy kodzie wyjścia 0.
   - Wykonuje niezależne `fsck_ffs -fn`, kontrolę rozmiaru FFS, ponowny montaż RO z porównaniem SHA-256 i metadanych oraz `pm_verify_reload` **przed** usunięciem kopii `backup.dump`.

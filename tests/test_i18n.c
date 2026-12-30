@@ -183,6 +183,34 @@ main(void)
 		    strcmp(pm_tr("operacja przerwana przed pełną weryfikacją"),
 		    "operation interrupted before full verification") != 0)
 			return 21;
+		snprintf(left_msg, sizeof left_msg,
+		    "SHRINK FFS: /tmp i /var/tmp podlegają automatycznemu "
+		    "czyszczeniu w OpenBSD (rc(8)/daily(8)); wybierz trwały "
+		    "katalog poza /tmp i /var/tmp");
+		pm_tr_buffer(left_msg, sizeof left_msg);
+		if (strcmp(left_msg,
+		    "SHRINK FFS: /tmp and /var/tmp are automatically cleaned "
+		    "on OpenBSD (rc(8)/daily(8)); choose a persistent directory "
+		    "outside /tmp and /var/tmp") != 0)
+			return 22;
+		snprintf(left_msg, sizeof left_msg,
+		    "SHRINK FFS: katalog kopii (/mnt/link) prowadzi przez "
+		    "dowiązanie do katalogu tymczasowego (/tmp); wybierz trwały "
+		    "katalog poza /tmp i /var/tmp");
+		pm_tr_buffer(left_msg, sizeof left_msg);
+		if (strcmp(left_msg,
+		    "SHRINK FFS: backup directory (/mnt/link) resolves via "
+		    "symlink to temporary directory (/tmp); choose a persistent "
+		    "directory outside /tmp and /var/tmp") != 0)
+			return 23;
+		snprintf(left_msg, sizeof left_msg,
+		    "SHRINK FFS: brak uprawnień zapisu w katalogu kopii /mnt/ro");
+		pm_tr_buffer(left_msg, sizeof left_msg);
+		if (strcmp(left_msg,
+		    "SHRINK FFS: no write permission in backup directory /mnt/ro") != 0 ||
+		    strcmp(pm_tr("Wybierz trwały katalog poza /tmp i /var/tmp…"),
+		    "Choose a persistent directory outside /tmp and /var/tmp…") != 0)
+			return 24;
 	}
 	if (pm_language_save(PM_LANG_PL) != 0)
 		return 4;

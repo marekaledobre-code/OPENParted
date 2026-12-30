@@ -23,6 +23,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1684,9 +1685,10 @@ validate_resize_op(const PmDisk *orig, const PmDisk *sim,
 			    "disklabel urządzenia)");
 			return -1;
 		}
-		if (caps->device_backend && op->backup_dir[0] != '\0' &&
+		if (caps->device_backend &&
 		    (strcasecmp(rp->fs, "ffs") == 0 ||
-		    pm_fs_can_shrink_offline(rp->fs, 0)) &&
+		    (op->backup_dir[0] != '\0' &&
+		    pm_fs_can_shrink_offline(rp->fs, 0))) &&
 		    pm_backup_dir_validate(op->backup_dir, sim, rp, NULL, err,
 		    errlen) != 0)
 			return -1;
@@ -2637,6 +2639,77 @@ valid_device_name(const char *dev)
 	return 1;
 }
 
+static int
+is_temp_cleanup_path(const char *p)
+{
+	if (p == NULL)
+		return 0;
+	if (strcmp(p, "/tmp") == 0 || strncmp(p, "/tmp/", 5) == 0)
+		return 1;
+	if (strcmp(p, "/var/tmp") == 0 || strncmp(p, "/var/tmp/", 9) == 0)
+		return 1;
+	return 0;
+}
+
+static int
+ancestor_resolves_to_temp(const char *clean, char *resolved_out,
+    size_t resolved_len)
+{
+	char anc[PATH_MAX], rbuf[PATH_MAX];
+	char *slash;
+
+	if (strlcpy(anc, clean, sizeof anc) >= sizeof anc)
+		return 0;
+	while ((slash = strrchr(anc, '/')) != NULL && slash != anc) {
+		*slash = '\0';
+		if (realpath(anc, rbuf) != NULL) {
+			if (is_temp_cleanup_path(rbuf)) {
+				if (resolved_out != NULL && resolved_len > 0)
+					strlcpy(resolved_out, rbuf,
+					    resolved_len);
+				return 1;
+			}
+			return 0;
+		}
+	}
+	return 0;
+}
+
+static int
+is_volatile_or_pseudo_fs(const char *fstype)
+{
+	if (fstype == NULL)
+		return 1;
+	return strcasecmp(fstype, "mfs") == 0 ||
+	    strcasecmp(fstype, "tmpfs") == 0 ||
+	    strcasecmp(fstype, "procfs") == 0 ||
+	    strcasecmp(fstype, "kernfs") == 0 ||
+	    strcasecmp(fstype, "fdesc") == 0 ||
+	    strcasecmp(fstype, "cd9660") == 0;
+}
+
+static int
+is_system_mount_excluded_default(const char *mnt)
+{
+	if (mnt == NULL || mnt[0] != '/')
+		return 1;
+	if (strcmp(mnt, "/") == 0)
+		return 1;
+	if (is_temp_cleanup_path(mnt))
+		return 1;
+	if (strcmp(mnt, "/var") == 0 || strncmp(mnt, "/var/", 5) == 0)
+		return 1;
+	if (strcmp(mnt, "/usr") == 0 || strncmp(mnt, "/usr/", 5) == 0)
+		return 1;
+	if (strcmp(mnt, "/dev") == 0 || strncmp(mnt, "/dev/", 5) == 0)
+		return 1;
+	if (strcmp(mnt, "/etc") == 0 || strncmp(mnt, "/etc/", 5) == 0)
+		return 1;
+	if (strcmp(mnt, "/altroot") == 0 || strncmp(mnt, "/altroot/", 9) == 0)
+		return 1;
+	return 0;
+}
+
 int
 pm_backup_dir_validate(const char *dir, const PmDisk *disk,
     const PmPartition *part, uint64_t *avail_bytes, char *err, size_t errlen)
@@ -2644,13 +2717,23 @@ pm_backup_dir_validate(const char *dir, const PmDisk *disk,
 	struct stat st;
 	struct statfs sfs;
 	struct statvfs svfs;
+	char clean[PATH_MAX], resolved[PATH_MAX], rtmp[PATH_MAX];
 	const char *p;
+	size_t len;
 
 	if (avail_bytes != NULL)
 		*avail_bytes = 0;
 	if (err != NULL && errlen > 0)
 		err[0] = '\0';
-	if (dir == NULL || dir[0] != '/') {
+	if (dir == NULL || dir[0] == '\0') {
+		if (err != NULL)
+			snprintf(err, errlen,
+			    "SHRINK FFS wymaga jawnego, trwałego katalogu "
+			    "roboczego poza /tmp, /var/tmp i zmniejszanym "
+			    "systemem plików");
+		return -1;
+	}
+	if (dir[0] != '/') {
 		if (err != NULL)
 			snprintf(err, errlen,
 			    "Katalog kopii dump musi być ścieżką bezwzględną "
@@ -2668,45 +2751,259 @@ pm_backup_dir_validate(const char *dir, const PmDisk *disk,
 			return -1;
 		}
 	}
-	if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
+	if (strlcpy(clean, dir, sizeof clean) >= sizeof clean) {
 		if (err != NULL)
 			snprintf(err, errlen,
 			    "Katalog kopii dump nie istnieje lub nie jest "
 			    "katalogiem: %s", dir);
 		return -1;
 	}
-	if (statfs(dir, &sfs) != 0) {
+	len = strlen(clean);
+	while (len > 1 && clean[len - 1] == '/')
+		clean[--len] = '\0';
+	/*
+	 * Na OpenBSD 8.0 /var/tmp jest dowiązaniem symbolicznym do ../tmp,
+	 * a /tmp jest bezwarunkowo czyszczone przy starcie (/etc/rc) oraz
+	 * okresowo przez /etc/daily (hier(7), daily(8)). Odrzucamy zarówno
+	 * ścieżki w /tmp i /var/tmp, jak i dowiązania prowadzące do nich.
+	 */
+	if (is_temp_cleanup_path(clean)) {
+		if (err != NULL)
+			snprintf(err, errlen,
+			    "SHRINK FFS: /tmp i /var/tmp podlegają "
+			    "automatycznemu czyszczeniu w OpenBSD "
+			    "(rc(8)/daily(8)); wybierz trwały katalog poza "
+			    "/tmp i /var/tmp");
+		return -1;
+	}
+	if (realpath(clean, resolved) == NULL) {
+		int rerr = errno;
+
+		if (ancestor_resolves_to_temp(clean, rtmp, sizeof rtmp)) {
+			if (err != NULL)
+				snprintf(err, errlen,
+				    "SHRINK FFS: katalog kopii (%s) prowadzi "
+				    "przez dowiązanie do katalogu "
+				    "tymczasowego (%s); wybierz trwały "
+				    "katalog poza /tmp i /var/tmp",
+				    clean, rtmp);
+			return -1;
+		}
+		if (rerr == EACCES) {
+			if (err != NULL)
+				snprintf(err, errlen,
+				    "SHRINK FFS: brak uprawnień dostępu do "
+				    "katalogu kopii %s: %s",
+				    clean, strerror(rerr));
+			return -1;
+		}
+		if (err != NULL)
+			snprintf(err, errlen,
+			    "Katalog kopii dump nie istnieje lub nie jest "
+			    "katalogiem: %s", dir);
+		return -1;
+	}
+	if (is_temp_cleanup_path(resolved)) {
+		if (err != NULL)
+			snprintf(err, errlen,
+			    "SHRINK FFS: katalog kopii (%s) prowadzi przez "
+			    "dowiązanie do katalogu tymczasowego (%s); "
+			    "wybierz trwały katalog poza /tmp i /var/tmp",
+			    clean, resolved);
+		return -1;
+	}
+	if (stat(resolved, &st) != 0) {
+		if (err != NULL) {
+			if (errno == EACCES)
+				snprintf(err, errlen,
+				    "SHRINK FFS: brak uprawnień dostępu do "
+				    "katalogu kopii %s: %s",
+				    clean, strerror(errno));
+			else
+				snprintf(err, errlen,
+				    "Katalog kopii dump nie istnieje lub nie "
+				    "jest katalogiem: %s", dir);
+		}
+		return -1;
+	}
+	if (!S_ISDIR(st.st_mode)) {
+		if (err != NULL)
+			snprintf(err, errlen,
+			    "Katalog kopii dump nie istnieje lub nie jest "
+			    "katalogiem: %s", dir);
+		return -1;
+	}
+	if (statfs(resolved, &sfs) != 0) {
 		if (err != NULL)
 			snprintf(err, errlen,
 			    "Nie można sprawdzić systemu plików katalogu %s: "
-			    "%s", dir, strerror(errno));
+			    "%s", clean, strerror(errno));
 		return -1;
 	}
-	if (disk != NULL && disk->name[0] != '\0' &&
-	    strncmp(sfs.f_mntfromname, "/dev/", 5) == 0) {
-		char bdisk[PM_NAME_LEN], blet[4];
-		char tlet = pm_partition_device_letter(part);
+	if (is_volatile_or_pseudo_fs(sfs.f_fstypename)) {
+		if (err != NULL)
+			snprintf(err, errlen,
+			    "SHRINK FFS: katalog kopii (%s) leży na ulotnym "
+			    "systemie plików %s; wymagany trwały nośnik",
+			    clean, sfs.f_fstypename);
+		return -1;
+	}
+	if ((sfs.f_flags & MNT_RDONLY) != 0) {
+		if (err != NULL)
+			snprintf(err, errlen,
+			    "SHRINK FFS: katalog kopii (%s) leży na systemie "
+			    "plików zamontowanym tylko do odczytu", clean);
+		return -1;
+	}
+	if ((st.st_mode & (S_IWUSR | S_IWGRP | S_IWOTH)) == 0 ||
+	    (st.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH)) == 0 ||
+	    (st.st_flags & (UF_IMMUTABLE | SF_IMMUTABLE | UF_APPEND |
+	    SF_APPEND)) != 0 ||
+	    (st.st_uid == geteuid() &&
+	    (st.st_mode & (S_IWUSR | S_IXUSR)) != (S_IWUSR | S_IXUSR)) ||
+	    (geteuid() == 0 && access(resolved, W_OK | X_OK) != 0)) {
+		if (err != NULL)
+			snprintf(err, errlen,
+			    "SHRINK FFS: brak uprawnień zapisu w katalogu "
+			    "kopii %s", clean);
+		return -1;
+	}
+	if (part != NULL && part->mount[0] == '/') {
+		struct stat mst;
 
-		if (pm_dev_to_disk(sfs.f_mntfromname, bdisk, sizeof bdisk,
-		    blet, sizeof blet) == 0 && strcmp(bdisk, disk->name) == 0 &&
+		if (strcmp(sfs.f_mntonname, part->mount) == 0 ||
+		    (stat(part->mount, &mst) == 0 &&
+		    mst.st_dev == st.st_dev)) {
+			if (err != NULL)
+				snprintf(err, errlen,
+				    "Katalog kopii dump (%s) nie może "
+				    "znajdować się na zmniejszanej partycji "
+				    "(%s)", clean,
+				    sfs.f_mntfromname[0] != '\0' ?
+				    sfs.f_mntfromname : part->mount);
+			return -1;
+		}
+	}
+	if (disk != NULL && disk->name[0] != '\0') {
+		char bdisk[PM_NAME_LEN], blet[4], tblock[64];
+		char tlet = pm_partition_device_letter(part);
+		struct stat bst;
+
+		if (tlet != '\0') {
+			snprintf(tblock, sizeof tblock, "/dev/%s%c",
+			    disk->name, tlet);
+			if (strcmp(sfs.f_mntfromname, tblock) == 0 ||
+			    (stat(tblock, &bst) == 0 &&
+			    S_ISBLK(bst.st_mode) &&
+			    bst.st_rdev == st.st_dev)) {
+				if (err != NULL)
+					snprintf(err, errlen,
+					    "Katalog kopii dump (%s) nie może "
+					    "znajdować się na zmniejszanej "
+					    "partycji (%s)", clean, tblock);
+				return -1;
+			}
+		}
+		if (strncmp(sfs.f_mntfromname, "/dev/", 5) == 0 &&
+		    pm_dev_to_disk(sfs.f_mntfromname, bdisk, sizeof bdisk,
+		    blet, sizeof blet) == 0 &&
+		    strcmp(bdisk, disk->name) == 0 &&
 		    (tlet == '\0' || blet[0] == tlet)) {
 			if (err != NULL)
 				snprintf(err, errlen,
 				    "Katalog kopii dump (%s) nie może "
 				    "znajdować się na zmniejszanej partycji "
-				    "(%s)", dir, sfs.f_mntfromname);
+				    "(%s)", clean, sfs.f_mntfromname);
 			return -1;
 		}
 	}
-	if (statvfs(dir, &svfs) != 0) {
+	if (statvfs(resolved, &svfs) != 0) {
 		if (err != NULL)
 			snprintf(err, errlen,
 			    "Nie można sprawdzić wolnego miejsca w %s: %s",
-			    dir, strerror(errno));
+			    clean, strerror(errno));
 		return -1;
 	}
 	if (avail_bytes != NULL)
 		*avail_bytes = (uint64_t)svfs.f_bavail * (uint64_t)svfs.f_frsize;
+	return 0;
+}
+
+static void
+consider_backup_candidate(const char *cand, const PmDisk *disk,
+    const PmPartition *part, uint64_t need_bytes, char *best, size_t bestlen,
+    int *best_rank, uint64_t *best_avail)
+{
+	struct statfs sfs;
+	char resolved[PATH_MAX], bdisk[PM_NAME_LEN], blet[4], err[256];
+	uint64_t avail = 0;
+	int rank = 1;
+
+	if (cand == NULL || cand[0] != '/')
+		return;
+	if (pm_backup_dir_validate(cand, disk, part, &avail, err,
+	    sizeof err) != 0)
+		return;
+	if (realpath(cand, resolved) == NULL ||
+	    access(resolved, W_OK | X_OK) != 0)
+		return;
+	if (need_bytes > 0 && avail < need_bytes)
+		return;
+	if (statfs(resolved, &sfs) != 0)
+		return;
+	if (strncmp(sfs.f_mntfromname, "/dev/", 5) == 0 &&
+	    pm_dev_to_disk(sfs.f_mntfromname, bdisk, sizeof bdisk, blet,
+	    sizeof blet) == 0) {
+		int is_virt = strncmp(bdisk, "vnd", 3) == 0 ||
+		    strncmp(bdisk, "svnd", 4) == 0 ||
+		    strncmp(bdisk, "rd", 2) == 0;
+		int same_disk = disk != NULL && disk->name[0] != '\0' &&
+		    strcmp(bdisk, disk->name) == 0;
+
+		if (!same_disk && !is_virt)
+			rank = 2;	/* osobny fizyczny dysk */
+		else if (!same_disk)
+			rank = 1;
+		else
+			rank = 0;	/* inna partycja tego samego dysku */
+	}
+	if (best[0] == '\0' || rank > *best_rank ||
+	    (rank == *best_rank && avail > *best_avail)) {
+		*best_rank = rank;
+		*best_avail = avail;
+		strlcpy(best, cand, bestlen);
+	}
+}
+
+int
+pm_backup_dir_pick_default(const PmDisk *disk, const PmPartition *part,
+    uint64_t need_bytes, char *out, size_t outlen)
+{
+	struct statfs *mnts = NULL;
+	const char *home;
+	char best[PM_TEXT_LEN] = "";
+	uint64_t best_avail = 0;
+	int best_rank = -1, n, i;
+
+	if (out == NULL || outlen == 0)
+		return -1;
+	out[0] = '\0';
+	home = getenv("HOME");
+	if (home != NULL && home[0] == '/')
+		consider_backup_candidate(home, disk, part, need_bytes, best,
+		    sizeof best, &best_rank, &best_avail);
+	n = getmntinfo(&mnts, MNT_NOWAIT);
+	for (i = 0; i < n; i++) {
+		const char *mnt = mnts[i].f_mntonname;
+
+		if (is_system_mount_excluded_default(mnt))
+			continue;
+		consider_backup_candidate(mnt, disk, part, need_bytes, best,
+		    sizeof best, &best_rank, &best_avail);
+	}
+	if (best[0] == '\0')
+		return -1;
+	strlcpy(out, best, outlen);
 	return 0;
 }
 

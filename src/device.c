@@ -2199,7 +2199,7 @@ pm_ffs_shrink_validate_backup_dir(const char *dir, const PmDisk *disk,
     int *same_disk_out, char *err, size_t errlen)
 {
 	struct statfs sfs;
-	char clean[PM_TEXT_LEN];
+	char clean[PM_TEXT_LEN], resolved[PATH_MAX];
 	uint64_t avail = 0;
 	size_t len;
 
@@ -2210,34 +2210,37 @@ pm_ffs_shrink_validate_backup_dir(const char *dir, const PmDisk *disk,
 	if (dir == NULL || dir[0] == '\0') {
 		snprintf(err, errlen,
 		    "SHRINK FFS wymaga jawnego, trwałego katalogu roboczego "
-		    "poza /tmp i zmniejszanym systemem plików");
+		    "poza /tmp, /var/tmp i zmniejszanym systemem plików");
 		return -1;
 	}
-	strlcpy(clean, dir, sizeof clean);
+	if (strlcpy(clean, dir, sizeof clean) >= sizeof clean) {
+		snprintf(err, errlen,
+		    "Katalog kopii dump nie istnieje lub nie jest "
+		    "katalogiem: %s", dir);
+		return -1;
+	}
 	len = strlen(clean);
 	while (len > 1 && clean[len - 1] == '/')
 		clean[--len] = '\0';
-	if (strcmp(clean, "/tmp") == 0 || strncmp(clean, "/tmp/", 5) == 0) {
-		snprintf(err, errlen,
-		    "SHRINK FFS: /tmp nie może być jedynym miejscem kopii "
-		    "odzyskiwania; wybierz trwały katalog poza /tmp");
-		return -1;
-	}
 	if (pm_backup_dir_validate(clean, disk, part, &avail, err,
 	    errlen) != 0)
 		return -1;
-	if (statfs(clean, &sfs) != 0) {
+	if (realpath(clean, resolved) == NULL) {
+		snprintf(err, errlen,
+		    "Katalog kopii dump nie istnieje lub nie jest "
+		    "katalogiem: %s", clean);
+		return -1;
+	}
+	if (access(resolved, W_OK | X_OK) != 0) {
+		snprintf(err, errlen,
+		    "SHRINK FFS: brak uprawnień zapisu w katalogu kopii %s",
+		    clean);
+		return -1;
+	}
+	if (statfs(resolved, &sfs) != 0) {
 		snprintf(err, errlen,
 		    "SHRINK FFS: nie można sprawdzić systemu plików %s: %s",
 		    clean, strerror(errno));
-		return -1;
-	}
-	if (strcasecmp(sfs.f_fstypename, "mfs") == 0 ||
-	    strcasecmp(sfs.f_fstypename, "tmpfs") == 0) {
-		snprintf(err, errlen,
-		    "SHRINK FFS: katalog kopii (%s) leży na ulotnym systemie "
-		    "plików %s; wymagany trwały nośnik",
-		    clean, sfs.f_fstypename);
 		return -1;
 	}
 	if (same_disk_out != NULL && disk != NULL && disk->name[0] != '\0' &&
@@ -2824,6 +2827,37 @@ ffs_shrink_prepare_ctx(PmFfsShrinkCtx *ctx, const char *bdir,
 	blen = strlen(clean_bdir);
 	while (blen > 1 && clean_bdir[blen - 1] == '/')
 		clean_bdir[--blen] = '\0';
+	if (blockpath != NULL && blockpath[0] == '/') {
+		char resolved_bdir[PATH_MAX], d1[PM_NAME_LEN], l1[4];
+		char d2[PM_NAME_LEN], l2[4];
+		struct stat bst_dir, bst_dev;
+		struct statfs bsfs;
+
+		if (realpath(clean_bdir, resolved_bdir) == NULL ||
+		    stat(resolved_bdir, &bst_dir) != 0 ||
+		    statfs(resolved_bdir, &bsfs) != 0) {
+			snprintf(err, errlen,
+			    "SHRINK FFS: nie można sprawdzić systemu plików "
+			    "%s: %s", clean_bdir, strerror(errno));
+			return -1;
+		}
+		if (strcmp(bsfs.f_mntfromname, blockpath) == 0 ||
+		    (stat(blockpath, &bst_dev) == 0 &&
+		    S_ISBLK(bst_dev.st_mode) &&
+		    bst_dev.st_rdev == bst_dir.st_dev) ||
+		    (strncmp(bsfs.f_mntfromname, "/dev/", 5) == 0 &&
+		    pm_dev_to_disk(bsfs.f_mntfromname, d1, sizeof d1, l1,
+		    sizeof l1) == 0 &&
+		    pm_dev_to_disk(blockpath, d2, sizeof d2, l2,
+		    sizeof l2) == 0 &&
+		    strcmp(d1, d2) == 0 && l1[0] == l2[0])) {
+			snprintf(err, errlen,
+			    "Katalog kopii dump (%s) nie może znajdować się "
+			    "na zmniejszanej partycji (%s)",
+			    clean_bdir, blockpath);
+			return -1;
+		}
+	}
 
 	snprintf(ctx->work_dir, sizeof ctx->work_dir,
 	    "%s/pm-ffs-shrink.XXXXXX", clean_bdir);

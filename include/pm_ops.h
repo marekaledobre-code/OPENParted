@@ -208,10 +208,17 @@ uint64_t pm_partition_resize_min_lba(const PmDisk *disk,
 uint64_t pm_partition_resize_snap(const PmDisk *disk, const PmPartition *part,
     uint64_t requested, uint64_t min_lba, uint64_t max_lba);
 
-/* Walidacja katalogu kopii dump dla SHRINK FFS (istniejący katalog,
- * poza zmniejszaną partycją, zwraca wolne miejsce w bajtach). */
+/* Walidacja trwałego katalogu kopii dump dla SHRINK FFS (poza /tmp,
+ * /var/tmp, dowiązaniami do nich, ulotnymi FS i zmniejszaną partycją;
+ * zwraca wolne miejsce w bajtach). */
 int pm_backup_dir_validate(const char *dir, const PmDisk *disk,
     const PmPartition *part, uint64_t *avail_bytes, char *err, size_t errlen);
+
+/* Wybór bezpiecznego domyślnego katalogu kopii dump (preferuje osobny
+ * fizyczny dysk; brak fallbacku do /tmp i /var/tmp — ustawia out=""
+ * i zwraca -1, gdy trzeba jawnego wyboru użytkownika). */
+int pm_backup_dir_pick_default(const PmDisk *disk, const PmPartition *part,
+    uint64_t need_bytes, char *out, size_t outlen);
 
 int pm_verify_reload(const PmDisk *expected, const PmDisk *loaded,
     int device, char *err, size_t errlen);

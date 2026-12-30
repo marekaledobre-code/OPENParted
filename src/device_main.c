@@ -99,14 +99,19 @@ main(int argc, char **argv)
 
 				if (bd[0] == '/' &&
 				    pm_backup_dir_validate(bd, NULL, NULL, NULL,
-				    perr, sizeof perr) == 0)
+				    perr, sizeof perr) == 0) {
+					char rbd[PATH_MAX];
+
 					unveil(bd, "rwc");
+					if (realpath(bd, rbd) != NULL &&
+					    strcmp(rbd, bd) != 0)
+						unveil(rbd, "rwc");
+				}
 			}
 		}
 	}
 	unveil(dir, "rwc");
 	unveil("/tmp", "rwc");
-	unveil("/var/tmp", "rwc");
 	unveil("/dev", "rw");
 	unveil("/etc", "r");
 	unveil("/usr/lib", "r");

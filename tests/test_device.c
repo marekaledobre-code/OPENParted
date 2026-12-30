@@ -11,6 +11,7 @@
 #include "pm_model.h"
 #include "pm_ops.h"
 
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/time.h>
@@ -588,29 +589,184 @@ ffs_shrink_recovery_tests(void)
 	char err[512] = "", preserved[560] = "";
 	uint64_t avail = 0;
 	int same_disk = 0;
-	char d1[] = "/var/tmp/pm-ffs-t1.XXXXXX";
-	char d2[] = "/var/tmp/pm-ffs-t2.XXXXXX";
+	char cwd[PATH_MAX], pbase[PATH_MAX], pdir[PATH_MAX];
+	char d1[PATH_MAX], d2[PATH_MAX];
+	char link_tmp[PATH_MAX], link_tmp_sub[PATH_MAX], link_vartmp[PATH_MAX];
+	char real_persist[PATH_MAX], link_persist[PATH_MAX], noperm[PATH_MAX];
+	char tmp_sub[] = "/tmp/pm-ffs-tmpsub.XXXXXX";
+	char def_dir[PM_TEXT_LEN], saved_home[PATH_MAX];
+	const char *orig_home;
+	int had_home = 0;
+	struct statfs psfs;
+	PmDisk test_disk, other_disk;
+	PmPartition test_part, other_part;
 	PmFfsTree t1, t2;
 	struct stat st;
 	struct SimFfsState sim;
 	PmFfsShrinkHooks hooks;
 
-	/* 1. Walidacja trwałego katalogu kopii (zakaz /tmp i pustego) */
+	(void)mkdir("tests/out", 0700);
+	if (getcwd(cwd, sizeof cwd) == NULL)
+		strlcpy(cwd, ".", sizeof cwd);
+	snprintf(pbase, sizeof pbase, "%s/tests/out", cwd);
+	snprintf(pdir, sizeof pdir, "%s/pm-ffs-persist.XXXXXX", pbase);
+	check(mkdtemp(pdir) != NULL,
+	    "ffs-rec: utworzono trwały roboczy katalog testowy poza /tmp i /var/tmp");
+	snprintf(d1, sizeof d1, "%s/pm-ffs-t1.XXXXXX", pdir);
+	snprintf(d2, sizeof d2, "%s/pm-ffs-t2.XXXXXX", pdir);
+
+	/* 1. Walidacja trwałego katalogu kopii (zakaz /tmp, /var/tmp, dowiązań, braku miejsca i uprawnień) */
 	check(pm_ffs_shrink_validate_backup_dir("", NULL, NULL, 1024, &avail,
-	    &same_disk, err, sizeof err) != 0,
-	    "ffs-rec: odrzucono pusty katalog kopii (brak fallbacku na /tmp)");
+	    &same_disk, err, sizeof err) != 0 &&
+	    pm_backup_dir_validate("", NULL, NULL, &avail, err, sizeof err) != 0,
+	    "ffs-rec: odrzucono pusty katalog kopii (brak fallbacku na /tmp i /var/tmp)");
 	check(pm_ffs_shrink_validate_backup_dir("/tmp", NULL, NULL, 1024,
-	    &avail, &same_disk, err, sizeof err) != 0,
-	    "ffs-rec: odrzucono /tmp jako jedyne miejsce kopii");
+	    &avail, &same_disk, err, sizeof err) != 0 &&
+	    pm_backup_dir_validate("/tmp", NULL, NULL, &avail, err, sizeof err) != 0,
+	    "ffs-rec: odrzucono /tmp jako miejsce kopii odzyskiwania");
 	check(pm_ffs_shrink_validate_backup_dir("/tmp/sub", NULL, NULL, 1024,
-	    &avail, &same_disk, err, sizeof err) != 0,
-	    "ffs-rec: odrzucono podkatalog /tmp/sub");
-	check(pm_ffs_shrink_validate_backup_dir("/var/tmp", NULL, NULL,
+	    &avail, &same_disk, err, sizeof err) != 0 &&
+	    pm_backup_dir_validate("/tmp/sub", NULL, NULL, &avail, err, sizeof err) != 0,
+	    "ffs-rec: odrzucono nieistniejący podkatalog /tmp/sub");
+	if (mkdtemp(tmp_sub) != NULL) {
+		check(pm_ffs_shrink_validate_backup_dir(tmp_sub, NULL, NULL,
+		    1024, &avail, &same_disk, err, sizeof err) != 0 &&
+		    pm_backup_dir_validate(tmp_sub, NULL, NULL, &avail, err,
+		    sizeof err) != 0,
+		    "ffs-rec: odrzucono istniejący podkatalog w /tmp");
+	}
+	check(pm_ffs_shrink_validate_backup_dir("/var/tmp", NULL, NULL, 1024,
+	    &avail, &same_disk, err, sizeof err) != 0 &&
+	    pm_backup_dir_validate("/var/tmp", NULL, NULL, &avail, err,
+	    sizeof err) != 0,
+	    "ffs-rec: odrzucono /var/tmp (automatyczne czyszczenie / symlink do /tmp)");
+	check(pm_ffs_shrink_validate_backup_dir("/var/tmp/sub", NULL, NULL,
+	    1024, &avail, &same_disk, err, sizeof err) != 0 &&
+	    pm_backup_dir_validate("/var/tmp/sub", NULL, NULL, &avail, err,
+	    sizeof err) != 0,
+	    "ffs-rec: odrzucono podkatalog /var/tmp/sub");
+
+	/* Dowiązania symboliczne prowadzące do /tmp i /var/tmp */
+	snprintf(link_tmp, sizeof link_tmp, "%s/link-to-tmp", pdir);
+	snprintf(link_tmp_sub, sizeof link_tmp_sub, "%s/link-to-tmp/child", pdir);
+	snprintf(link_vartmp, sizeof link_vartmp, "%s/link-to-vartmp", pdir);
+	check(symlink("/tmp", link_tmp) == 0 &&
+	    symlink("/var/tmp", link_vartmp) == 0,
+	    "ffs-rec: utworzono testowe symlinki do /tmp i /var/tmp");
+	check(pm_ffs_shrink_validate_backup_dir(link_tmp, NULL, NULL, 1024,
+	    &avail, &same_disk, err, sizeof err) != 0 &&
+	    pm_backup_dir_validate(link_tmp, NULL, NULL, &avail, err,
+	    sizeof err) != 0,
+	    "ffs-rec: odrzucono symlink prowadzący do /tmp");
+	check(pm_ffs_shrink_validate_backup_dir(link_tmp_sub, NULL, NULL, 1024,
+	    &avail, &same_disk, err, sizeof err) != 0 &&
+	    strstr(err, "tymczasowego") != NULL,
+	    "ffs-rec: odrzucono podścieżkę pod symlinkiem do /tmp");
+	check(pm_ffs_shrink_validate_backup_dir(link_vartmp, NULL, NULL, 1024,
+	    &avail, &same_disk, err, sizeof err) != 0 &&
+	    pm_backup_dir_validate(link_vartmp, NULL, NULL, &avail, err,
+	    sizeof err) != 0,
+	    "ffs-rec: odrzucono symlink prowadzący do /var/tmp");
+	if (tmp_sub[0] == '/' && stat(tmp_sub, &st) == 0) {
+		char link_existing_sub[PATH_MAX];
+
+		snprintf(link_existing_sub, sizeof link_existing_sub,
+		    "%s/link-to-tmpsub", pdir);
+		if (symlink(tmp_sub, link_existing_sub) == 0) {
+			check(pm_ffs_shrink_validate_backup_dir(
+			    link_existing_sub, NULL, NULL, 1024, &avail,
+			    &same_disk, err, sizeof err) != 0,
+			    "ffs-rec: odrzucono symlink do podkatalogu /tmp");
+			(void)unlink(link_existing_sub);
+		}
+		(void)rmdir(tmp_sub);
+	}
+	(void)unlink(link_tmp);
+	(void)unlink(link_vartmp);
+
+	/* Brak miejsca i brak uprawnień */
+	check(pm_ffs_shrink_validate_backup_dir(pdir, NULL, NULL,
 	    UINT64_MAX / 2, &avail, &same_disk, err, sizeof err) != 0,
 	    "ffs-rec: brak miejsca zatrzymuje operację przed zmianami");
-	check(pm_ffs_shrink_validate_backup_dir("/var/tmp", NULL, NULL,
-	    1024, &avail, &same_disk, err, sizeof err) == 0 && avail >= 1024,
-	    "ffs-rec: trwały katalog /var/tmp zaakceptowany");
+	snprintf(noperm, sizeof noperm, "%s/noperm", pdir);
+	check(mkdir(noperm, 0500) == 0,
+	    "ffs-rec: utworzono katalog bez uprawnień zapisu (0500)");
+	check(pm_ffs_shrink_validate_backup_dir(noperm, NULL, NULL, 1024,
+	    &avail, &same_disk, err, sizeof err) != 0 &&
+	    pm_backup_dir_validate(noperm, NULL, NULL, &avail, err,
+	    sizeof err) != 0,
+	    "ffs-rec: odrzucono katalog bez uprawnień zapisu");
+	(void)chmod(noperm, 0700);
+	(void)rmdir(noperm);
+
+	/* Prawidłowy trwały katalog oraz symlink do trwałego katalogu */
+	snprintf(real_persist, sizeof real_persist, "%s/real-backup", pdir);
+	snprintf(link_persist, sizeof link_persist, "%s/link-backup", pdir);
+	check(mkdir(real_persist, 0700) == 0 &&
+	    symlink(real_persist, link_persist) == 0,
+	    "ffs-rec: utworzono trwały katalog i symlink do niego");
+	check(pm_ffs_shrink_validate_backup_dir(pdir, NULL, NULL, 1024,
+	    &avail, &same_disk, err, sizeof err) == 0 && avail >= 1024,
+	    "ffs-rec: prawidłowy trwały katalog zaakceptowany");
+	check(pm_ffs_shrink_validate_backup_dir(link_persist, NULL, NULL, 1024,
+	    &avail, &same_disk, err, sizeof err) == 0 && avail >= 1024,
+	    "ffs-rec: symlink prowadzący do trwałego katalogu zaakceptowany");
+
+	/* Katalog kopii na zmniejszanym systemie plików + polityka wyboru domyślnego */
+	if (statfs(pdir, &psfs) == 0) {
+		char pdisk[PM_NAME_LEN] = "", plet[4] = "";
+
+		memset(&test_disk, 0, sizeof test_disk);
+		memset(&test_part, 0, sizeof test_part);
+		test_part.kind = PM_KIND_LABEL;
+		strlcpy(test_part.mount, psfs.f_mntonname,
+		    sizeof test_part.mount);
+		check(pm_ffs_shrink_validate_backup_dir(pdir, NULL, &test_part,
+		    1024, &avail, &same_disk, err, sizeof err) != 0 &&
+		    pm_backup_dir_validate(pdir, NULL, &test_part, &avail,
+		    err, sizeof err) != 0,
+		    "ffs-rec: odrzucono backup na zmniejszanym punkcie montowania");
+		if (strncmp(psfs.f_mntfromname, "/dev/", 5) == 0 &&
+		    pm_dev_to_disk(psfs.f_mntfromname, pdisk, sizeof pdisk,
+		    plet, sizeof plet) == 0) {
+			memset(&test_part, 0, sizeof test_part);
+			test_part.kind = PM_KIND_LABEL;
+			strlcpy(test_disk.name, pdisk, sizeof test_disk.name);
+			snprintf(test_part.id, sizeof test_part.id, "%s%s",
+			    pdisk, plet);
+			check(pm_ffs_shrink_validate_backup_dir(pdir,
+			    &test_disk, &test_part, 1024, &avail, &same_disk,
+			    err, sizeof err) != 0,
+			    "ffs-rec: odrzucono backup na zmniejszanej partycji urządzenia");
+		}
+	}
+	orig_home = getenv("HOME");
+	if (orig_home != NULL) {
+		strlcpy(saved_home, orig_home, sizeof saved_home);
+		had_home = 1;
+	}
+	memset(&other_disk, 0, sizeof other_disk);
+	memset(&other_part, 0, sizeof other_part);
+	strlcpy(other_disk.name, "sd9", sizeof other_disk.name);
+	other_part.kind = PM_KIND_LABEL;
+	strlcpy(other_part.id, "sd9a", sizeof other_part.id);
+	(void)setenv("HOME", "/var/tmp", 1);
+	(void)pm_backup_dir_pick_default(&other_disk, &other_part, 1024,
+	    def_dir, sizeof def_dir);
+	check(strcmp(def_dir, "/var/tmp") != 0 && strcmp(def_dir, "/tmp") != 0,
+	    "ffs-rec: domyślny wybór nigdy nie zwraca /var/tmp ani /tmp");
+	(void)pm_backup_dir_pick_default(&other_disk, &other_part,
+	    UINT64_MAX / 2, def_dir, sizeof def_dir);
+	check(def_dir[0] == '\0',
+	    "ffs-rec: brak cichego fallbacku gdy żaden trwały katalog nie spełnia wymagań");
+	(void)setenv("HOME", pdir, 1);
+	check(pm_backup_dir_pick_default(&other_disk, &other_part, 1024,
+	    def_dir, sizeof def_dir) == 0 && strcmp(def_dir, pdir) == 0,
+	    "ffs-rec: domyślny wybór wskazuje trwały katalog na osobnym dysku");
+	if (had_home)
+		(void)setenv("HOME", saved_home, 1);
+	else
+		(void)unsetenv("HOME");
 
 	/* 2. Weryfikacja drzewa SHA-256 i pełnych metadanych */
 	check(mkdtemp(d1) != NULL && mkdtemp(d2) != NULL,
@@ -732,10 +888,36 @@ ffs_shrink_recovery_tests(void)
 	hooks.verify_reload = sim_verify_reload;
 	hooks.ctx = &sim;
 
+	/* 3.0. Odrzucenie /var/tmp i tego samego FS przed uruchomieniem narzędzi */
+	memset(&sim, 0, sizeof sim);
+	check(pm_ffs_shrink_run_simulated("/var/tmp", "/dev/rsd9a", "/dev/sd9a",
+	    1, 64ULL << 20, 32ULL << 20, 4ULL << 20, &hooks, preserved,
+	    sizeof preserved, err, sizeof err) != 0 && preserved[0] == '\0',
+	    "ffs-sim: /var/tmp odrzucony przed utworzeniem kopii i zmianą tablicy");
+	if (statfs(pdir, &psfs) == 0 &&
+	    strncmp(psfs.f_mntfromname, "/dev/", 5) == 0) {
+		memset(&sim, 0, sizeof sim);
+		check(pm_ffs_shrink_run_simulated(pdir, "/dev/rsd9a",
+		    psfs.f_mntfromname, 1, 64ULL << 20, 32ULL << 20,
+		    4ULL << 20, &hooks, preserved, sizeof preserved, err,
+		    sizeof err) != 0 && preserved[0] == '\0',
+		    "ffs-sim: backup na zmniejszanym urządzeniu blokowym odrzucony przed zmianami");
+	}
+	/* Błąd po zapisie na symlinku do trwałego katalogu zachowuje dump pod wskazaną ścieżką */
+	memset(&sim, 0, sizeof sim);
+	sim.fail_at = "newfs";
+	check(pm_ffs_shrink_run_simulated(link_persist, "/dev/rsd9a",
+	    "/dev/sd9a", 1, 64ULL << 20, 32ULL << 20, 4ULL << 20, &hooks,
+	    preserved, sizeof preserved, err, sizeof err) != 0 &&
+	    strncmp(preserved, link_persist, strlen(link_persist)) == 0 &&
+	    stat(preserved, &st) == 0 && strstr(err, preserved) != NULL,
+	    "ffs-sim: awaria przy symlinku do trwałego katalogu zachowuje dump dokładnie pod wskazaną ścieżką");
+	cleanup_preserved_dump(preserved);
+
 	/* 3a. Błąd dump (przed zmianami destrukcyjnymi) */
 	memset(&sim, 0, sizeof sim);
 	sim.fail_at = "dump";
-	check(pm_ffs_shrink_run_simulated("/var/tmp", "/dev/rsd9a", "/dev/sd9a",
+	check(pm_ffs_shrink_run_simulated(pdir, "/dev/rsd9a", "/dev/sd9a",
 	    1, 64ULL << 20, 32ULL << 20, 4ULL << 20, &hooks, preserved,
 	    sizeof preserved, err, sizeof err) != 0 && preserved[0] == '\0',
 	    "ffs-sim: błąd dump zatrzymuje przed zmianami bez osieroconej kopii");
@@ -743,7 +925,7 @@ ffs_shrink_recovery_tests(void)
 	/* 3b. Błąd weryfikacji dump (restore -t) */
 	memset(&sim, 0, sizeof sim);
 	sim.fail_at = "restore_t";
-	check(pm_ffs_shrink_run_simulated("/var/tmp", "/dev/rsd9a", "/dev/sd9a",
+	check(pm_ffs_shrink_run_simulated(pdir, "/dev/rsd9a", "/dev/sd9a",
 	    1, 64ULL << 20, 32ULL << 20, 4ULL << 20, &hooks, preserved,
 	    sizeof preserved, err, sizeof err) != 0 && preserved[0] == '\0',
 	    "ffs-sim: błąd restore -t zatrzymuje przed zmianami");
@@ -751,7 +933,7 @@ ffs_shrink_recovery_tests(void)
 	/* 3c. Błąd zapisu tablicy po dump -> kopia zachowana, brak fikcyjnego rollbacku */
 	memset(&sim, 0, sizeof sim);
 	sim.fail_at = "table";
-	check(pm_ffs_shrink_run_simulated("/var/tmp", "/dev/rsd9a", "/dev/sd9a",
+	check(pm_ffs_shrink_run_simulated(pdir, "/dev/rsd9a", "/dev/sd9a",
 	    1, 64ULL << 20, 32ULL << 20, 4ULL << 20, &hooks, preserved,
 	    sizeof preserved, err, sizeof err) != 0 &&
 	    preserved[0] != '\0' && stat(preserved, &st) == 0 &&
@@ -766,7 +948,7 @@ ffs_shrink_recovery_tests(void)
 	/* 3d. Błąd newfs -> kopia zachowana */
 	memset(&sim, 0, sizeof sim);
 	sim.fail_at = "newfs";
-	check(pm_ffs_shrink_run_simulated("/var/tmp", "/dev/rsd9a", "/dev/sd9a",
+	check(pm_ffs_shrink_run_simulated(pdir, "/dev/rsd9a", "/dev/sd9a",
 	    1, 64ULL << 20, 32ULL << 20, 4ULL << 20, &hooks, preserved,
 	    sizeof preserved, err, sizeof err) != 0 &&
 	    preserved[0] != '\0' && stat(preserved, &st) == 0 &&
@@ -780,7 +962,7 @@ ffs_shrink_recovery_tests(void)
 	/* 3e. Błąd restore (bez -y) -> kopia zachowana, mnt odmontowany */
 	memset(&sim, 0, sizeof sim);
 	sim.fail_at = "restore";
-	check(pm_ffs_shrink_run_simulated("/var/tmp", "/dev/rsd9a", "/dev/sd9a",
+	check(pm_ffs_shrink_run_simulated(pdir, "/dev/rsd9a", "/dev/sd9a",
 	    1, 64ULL << 20, 32ULL << 20, 4ULL << 20, &hooks, preserved,
 	    sizeof preserved, err, sizeof err) != 0 &&
 	    sim.saw_restore_no_y == 1 && sim.umount_calls >= 2 &&
@@ -792,7 +974,7 @@ ffs_shrink_recovery_tests(void)
 	/* 3f. Ostrzeżenie błędu odczytu z restore mimo kodu wyjścia 0 */
 	memset(&sim, 0, sizeof sim);
 	sim.restore_warn_on_ok = 1;
-	check(pm_ffs_shrink_run_simulated("/var/tmp", "/dev/rsd9a", "/dev/sd9a",
+	check(pm_ffs_shrink_run_simulated(pdir, "/dev/rsd9a", "/dev/sd9a",
 	    1, 64ULL << 20, 32ULL << 20, 4ULL << 20, &hooks, preserved,
 	    sizeof preserved, err, sizeof err) != 0 &&
 	    preserved[0] != '\0' && stat(preserved, &st) == 0 &&
@@ -803,7 +985,7 @@ ffs_shrink_recovery_tests(void)
 	/* 3g. Błąd niezależnego fsck_ffs -fn -> kopia zachowana */
 	memset(&sim, 0, sizeof sim);
 	sim.fail_at = "fsck";
-	check(pm_ffs_shrink_run_simulated("/var/tmp", "/dev/rsd9a", "/dev/sd9a",
+	check(pm_ffs_shrink_run_simulated(pdir, "/dev/rsd9a", "/dev/sd9a",
 	    1, 64ULL << 20, 32ULL << 20, 4ULL << 20, &hooks, preserved,
 	    sizeof preserved, err, sizeof err) != 0 &&
 	    preserved[0] != '\0' && stat(preserved, &st) == 0,
@@ -813,7 +995,7 @@ ffs_shrink_recovery_tests(void)
 	/* 3h. Zły rozmiar FFS po restore -> kopia zachowana */
 	memset(&sim, 0, sizeof sim);
 	sim.bad_after_size = 1;
-	check(pm_ffs_shrink_run_simulated("/var/tmp", "/dev/rsd9a", "/dev/sd9a",
+	check(pm_ffs_shrink_run_simulated(pdir, "/dev/rsd9a", "/dev/sd9a",
 	    1, 64ULL << 20, 32ULL << 20, 4ULL << 20, &hooks, preserved,
 	    sizeof preserved, err, sizeof err) != 0 &&
 	    preserved[0] != '\0' && stat(preserved, &st) == 0,
@@ -823,7 +1005,7 @@ ffs_shrink_recovery_tests(void)
 	/* 3i. Uszkodzony plik po restore -> wykryty SHA-256 i kopia zachowana */
 	memset(&sim, 0, sizeof sim);
 	sim.corrupt_after_restore = 1;
-	check(pm_ffs_shrink_run_simulated("/var/tmp", "/dev/rsd9a", "/dev/sd9a",
+	check(pm_ffs_shrink_run_simulated(pdir, "/dev/rsd9a", "/dev/sd9a",
 	    1, 64ULL << 20, 32ULL << 20, 4ULL << 20, &hooks, preserved,
 	    sizeof preserved, err, sizeof err) != 0 &&
 	    strstr(err, "SHA-256") != NULL &&
@@ -834,7 +1016,7 @@ ffs_shrink_recovery_tests(void)
 	/* 3j. Błąd końcowej weryfikacji granic (reload) -> kopia nadal zachowana */
 	memset(&sim, 0, sizeof sim);
 	sim.fail_at = "reload";
-	check(pm_ffs_shrink_run_simulated("/var/tmp", "/dev/rsd9a", "/dev/sd9a",
+	check(pm_ffs_shrink_run_simulated(pdir, "/dev/rsd9a", "/dev/sd9a",
 	    1, 64ULL << 20, 32ULL << 20, 4ULL << 20, &hooks, preserved,
 	    sizeof preserved, err, sizeof err) != 0 &&
 	    preserved[0] != '\0' && stat(preserved, &st) == 0,
@@ -843,7 +1025,7 @@ ffs_shrink_recovery_tests(void)
 
 	/* 3k. Pełny sukces -> czasy symlinków przywrócone przed umount, dump usunięty */
 	memset(&sim, 0, sizeof sim);
-	check(pm_ffs_shrink_run_simulated("/var/tmp", "/dev/rsd9a", "/dev/sd9a",
+	check(pm_ffs_shrink_run_simulated(pdir, "/dev/rsd9a", "/dev/sd9a",
 	    1, 64ULL << 20, 32ULL << 20, 4ULL << 20, &hooks, preserved,
 	    sizeof preserved, err, sizeof err) == 0 &&
 	    sim.saw_restore_no_y == 1 &&
@@ -854,12 +1036,15 @@ ffs_shrink_recovery_tests(void)
 	/* 3l. Brak symlinku po restore -> błąd przywracania mtime zachowuje dump */
 	memset(&sim, 0, sizeof sim);
 	sim.skip_restore_sym = 1;
-	check(pm_ffs_shrink_run_simulated("/var/tmp", "/dev/rsd9a", "/dev/sd9a",
+	check(pm_ffs_shrink_run_simulated(pdir, "/dev/rsd9a", "/dev/sd9a",
 	    1, 64ULL << 20, 32ULL << 20, 4ULL << 20, &hooks, preserved,
 	    sizeof preserved, err, sizeof err) != 0 &&
 	    preserved[0] != '\0' && stat(preserved, &st) == 0,
 	    "ffs-sim: brak odtworzonego symlinku zachowuje kopię dump");
 	cleanup_preserved_dump(preserved);
+	(void)unlink(link_persist);
+	(void)rmdir(real_persist);
+	(void)rmdir(pdir);
 }
 
 
