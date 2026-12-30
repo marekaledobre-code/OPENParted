@@ -772,6 +772,9 @@ ffs_shrink_recovery_tests(void)
 	    preserved[0] != '\0' && stat(preserved, &st) == 0 &&
 	    strstr(err, preserved) != NULL,
 	    "ffs-sim: błąd newfs zachowuje kopię dump");
+	check(strstr(err, "tablica partycji zapisana; nowy FFS nieutworzony") != NULL &&
+	    strstr(err, "nieznanym stanie") == NULL,
+	    "ffs-sim: po udanym zapisie tablicy stan przechodzi w TABLE_WRITTEN");
 	cleanup_preserved_dump(preserved);
 
 	/* 3e. Błąd restore (bez -y) -> kopia zachowana, mnt odmontowany */

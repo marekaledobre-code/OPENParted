@@ -161,6 +161,28 @@ main(void)
 		    "no automatic rollback — verified dump copy preserved in "
 		    "/var/tmp/backup.dump") != 0)
 			return 20;
+		snprintf(left_msg, sizeof left_msg,
+		    "SHRINK FFS nie powiódł się (EIO); stan: "
+		    "tablica partycji zapisana; nowy FFS nieutworzony; "
+		    "brak automatycznego cofania — zweryfikowana kopia dump "
+		    "zachowana w /var/tmp/backup.dump");
+		pm_tr_buffer(left_msg, sizeof left_msg);
+		if (strcmp(left_msg,
+		    "SHRINK FFS failed (EIO); state: "
+		    "partition table written; new FFS not created; "
+		    "no automatic rollback — verified dump copy preserved in "
+		    "/var/tmp/backup.dump") != 0 ||
+		    strcmp(pm_tr("tablica partycji niezmieniona; źródłowy FFS nienaruszony"),
+		    "partition table unchanged; source FFS intact") != 0 ||
+		    strcmp(pm_tr("utworzono pusty FFS (newfs); odtwarzanie nieukończone"),
+		    "empty FFS created (newfs); restore incomplete") != 0 ||
+		    strcmp(pm_tr("odtwarzanie zakończone, ale weryfikacja integralności/SHA-256 nie powiodła się"),
+		    "restore completed, but integrity/SHA-256 verification failed") != 0 ||
+		    strcmp(pm_tr("dane zweryfikowane, ale ponowny odczyt granic nie powiódł się"),
+		    "data verified, but re-reading boundaries failed") != 0 ||
+		    strcmp(pm_tr("operacja przerwana przed pełną weryfikacją"),
+		    "operation interrupted before full verification") != 0)
+			return 21;
 	}
 	if (pm_language_save(PM_LANG_PL) != 0)
 		return 4;
