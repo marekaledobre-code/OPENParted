@@ -908,6 +908,7 @@
 	{ "SHRINK FFS: utworzenie kopii dump nie powiodło się", "SHRINK FFS: dump backup creation failed" },
 	{ "SHRINK FFS: weryfikacja rozmiaru po restore nie powiodła się (przed=%llu B, po=%llu B, limit=%llu B)", "SHRINK FFS: size verification after restore failed (before=%llu B, after=%llu B, limit=%llu B)" },
 	{ "SHRINK FFS: za mało wolnego miejsca w %s na bezpieczną kopię dump (%s dostępne, wymagane >= %s)", "SHRINK FFS: not enough free space in %s for safe dump (%s available, required >= %s)" },
+	{ "SHRINK FFS: ścieżka katalogu kopii zmieniła się w trakcie walidacji (%s); przerwano przed zmianami", "SHRINK FFS: backup directory path changed during validation (%s); aborted before making changes" },
 	{ "SHRINK ffsv1 wymaga osobnego APPLY, potwierdzonego FS i dostępnego narzędzia resize_netbsd", "SHRINK ffsv1 requires a separate APPLY, confirmed FS, and available resize_netbsd tool" },
 	{ "SHRINK ffsv1: brak dostępu do %s", "SHRINK ffsv1: cannot access %s" },
 	{ "SHRINK ffsv1: brak miejsca na dane po zmniejszeniu (zajęte %llu B, pojemność celu %llu B)", "SHRINK ffsv1: insufficient space for data after shrink (used %llu B, target capacity %llu B)" },

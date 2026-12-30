@@ -2827,21 +2827,96 @@ ffs_shrink_prepare_ctx(PmFfsShrinkCtx *ctx, const char *bdir,
 	blen = strlen(clean_bdir);
 	while (blen > 1 && clean_bdir[blen - 1] == '/')
 		clean_bdir[--blen] = '\0';
-	if (blockpath != NULL && blockpath[0] == '/') {
-		char resolved_bdir[PATH_MAX], d1[PM_NAME_LEN], l1[4];
-		char d2[PM_NAME_LEN], l2[4];
-		struct stat bst_dir, bst_dev;
-		struct statfs bsfs;
+	{
+		char resolved_bdir[PATH_MAX], wresolved[PATH_MAX];
+		char wname[32], d1[PM_NAME_LEN], l1[4], d2[PM_NAME_LEN], l2[4];
+		struct stat bst_dir, bst_dev, wst;
+		struct statfs bsfs, wsfs;
+		struct statvfs bsvfs;
+		uint64_t pinned_avail;
+		int bdir_fd, wfd, attempt, created = 0;
 
-		if (realpath(clean_bdir, resolved_bdir) == NULL ||
-		    stat(resolved_bdir, &bst_dir) != 0 ||
-		    statfs(resolved_bdir, &bsfs) != 0) {
+		if (realpath(clean_bdir, resolved_bdir) == NULL) {
 			snprintf(err, errlen,
-			    "SHRINK FFS: nie można sprawdzić systemu plików "
-			    "%s: %s", clean_bdir, strerror(errno));
+			    "SHRINK FFS: nie można utworzyć katalogu kopii: %s",
+			    strerror(errno));
 			return -1;
 		}
-		if (strcmp(bsfs.f_mntfromname, blockpath) == 0 ||
+		if (strcmp(resolved_bdir, "/tmp") == 0 ||
+		    strncmp(resolved_bdir, "/tmp/", 5) == 0 ||
+		    strcmp(resolved_bdir, "/var/tmp") == 0 ||
+		    strncmp(resolved_bdir, "/var/tmp/", 9) == 0) {
+			snprintf(err, errlen,
+			    "SHRINK FFS: katalog kopii (%s) prowadzi przez "
+			    "dowiązanie do katalogu tymczasowego (%s); "
+			    "wybierz trwały katalog poza /tmp i /var/tmp",
+			    clean_bdir, resolved_bdir);
+			return -1;
+		}
+		/*
+		 * Przypinamy deskryptor kanonicznego katalogu z O_NOFOLLOW,
+		 * powtarzamy kontrole na deskryptorze (fstat/fstatfs/fstatvfs)
+		 * i tworzymy katalog roboczy przez mkdirat(bdir_fd, ...),
+		 * eliminując okno TOCTOU podmiany symlinku przed utworzeniem.
+		 */
+		bdir_fd = open(resolved_bdir,
+		    O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+		if (bdir_fd < 0) {
+			if (errno == ELOOP)
+				snprintf(err, errlen,
+				    "SHRINK FFS: ścieżka katalogu kopii "
+				    "zmieniła się w trakcie walidacji (%s); "
+				    "przerwano przed zmianami", clean_bdir);
+			else
+				snprintf(err, errlen,
+				    "SHRINK FFS: nie można utworzyć katalogu "
+				    "kopii: %s", strerror(errno));
+			return -1;
+		}
+		if (fstat(bdir_fd, &bst_dir) != 0 || !S_ISDIR(bst_dir.st_mode) ||
+		    fstatfs(bdir_fd, &bsfs) != 0 ||
+		    fstatvfs(bdir_fd, &bsvfs) != 0) {
+			int saved_e = errno;
+
+			close(bdir_fd);
+			snprintf(err, errlen,
+			    "SHRINK FFS: nie można sprawdzić systemu plików "
+			    "%s: %s", clean_bdir, strerror(saved_e));
+			return -1;
+		}
+		if (strcasecmp(bsfs.f_fstypename, "mfs") == 0 ||
+		    strcasecmp(bsfs.f_fstypename, "tmpfs") == 0 ||
+		    strcasecmp(bsfs.f_fstypename, "procfs") == 0 ||
+		    strcasecmp(bsfs.f_fstypename, "kernfs") == 0 ||
+		    strcasecmp(bsfs.f_fstypename, "fdesc") == 0 ||
+		    strcasecmp(bsfs.f_fstypename, "cd9660") == 0) {
+			close(bdir_fd);
+			snprintf(err, errlen,
+			    "SHRINK FFS: katalog kopii (%s) leży na ulotnym "
+			    "systemie plików %s; wymagany trwały nośnik",
+			    clean_bdir, bsfs.f_fstypename);
+			return -1;
+		}
+		if ((bsfs.f_flags & MNT_RDONLY) != 0) {
+			close(bdir_fd);
+			snprintf(err, errlen,
+			    "SHRINK FFS: katalog kopii (%s) leży na systemie "
+			    "plików zamontowanym tylko do odczytu", clean_bdir);
+			return -1;
+		}
+		if (strcmp(bsfs.f_mntonname, "/tmp") == 0 ||
+		    strncmp(bsfs.f_mntonname, "/tmp/", 5) == 0 ||
+		    strcmp(bsfs.f_mntonname, "/var/tmp") == 0 ||
+		    strncmp(bsfs.f_mntonname, "/var/tmp/", 9) == 0) {
+			close(bdir_fd);
+			snprintf(err, errlen,
+			    "SHRINK FFS: ścieżka katalogu kopii zmieniła się "
+			    "w trakcie walidacji (%s); przerwano przed "
+			    "zmianami", clean_bdir);
+			return -1;
+		}
+		if (blockpath != NULL && blockpath[0] == '/' &&
+		    (strcmp(bsfs.f_mntfromname, blockpath) == 0 ||
 		    (stat(blockpath, &bst_dev) == 0 &&
 		    S_ISBLK(bst_dev.st_mode) &&
 		    bst_dev.st_rdev == bst_dir.st_dev) ||
@@ -2850,23 +2925,81 @@ ffs_shrink_prepare_ctx(PmFfsShrinkCtx *ctx, const char *bdir,
 		    sizeof l1) == 0 &&
 		    pm_dev_to_disk(blockpath, d2, sizeof d2, l2,
 		    sizeof l2) == 0 &&
-		    strcmp(d1, d2) == 0 && l1[0] == l2[0])) {
+		    strcmp(d1, d2) == 0 && l1[0] == l2[0]))) {
+			close(bdir_fd);
 			snprintf(err, errlen,
 			    "Katalog kopii dump (%s) nie może znajdować się "
 			    "na zmniejszanej partycji (%s)",
 			    clean_bdir, blockpath);
 			return -1;
 		}
-	}
+		pinned_avail = (uint64_t)bsvfs.f_bavail *
+		    (uint64_t)bsvfs.f_frsize;
+		if (pinned_avail < need_tmp) {
+			char have_h[32], need_h[32];
 
-	snprintf(ctx->work_dir, sizeof ctx->work_dir,
-	    "%s/pm-ffs-shrink.XXXXXX", clean_bdir);
-	if (mkdtemp(ctx->work_dir) == NULL) {
-		snprintf(err, errlen,
-		    "SHRINK FFS: nie można utworzyć katalogu kopii: %s",
-		    strerror(errno));
-		ctx->work_dir[0] = '\0';
-		return -1;
+			close(bdir_fd);
+			pm_human_iec(pinned_avail, have_h, sizeof have_h);
+			pm_human_iec(need_tmp, need_h, sizeof need_h);
+			snprintf(err, errlen,
+			    "SHRINK FFS: za mało wolnego miejsca w %s na "
+			    "bezpieczną kopię dump (%s dostępne, wymagane >= %s)",
+			    clean_bdir, have_h, need_h);
+			return -1;
+		}
+		for (attempt = 0; attempt < 64; attempt++) {
+			uint32_t r = arc4random();
+
+			snprintf(wname, sizeof wname, "pm-ffs-shrink.%06x",
+			    (unsigned int)(r & 0xffffffU));
+			if (mkdirat(bdir_fd, wname, 0700) == 0) {
+				created = 1;
+				break;
+			}
+			if (errno != EEXIST)
+				break;
+		}
+		if (!created) {
+			int saved_e = errno;
+
+			close(bdir_fd);
+			snprintf(err, errlen,
+			    "SHRINK FFS: nie można utworzyć katalogu kopii: %s",
+			    strerror(saved_e));
+			return -1;
+		}
+		if (snprintf(ctx->work_dir, sizeof ctx->work_dir, "%s/%s",
+		    resolved_bdir, wname) >= (int)sizeof ctx->work_dir) {
+			(void)unlinkat(bdir_fd, wname, AT_REMOVEDIR);
+			close(bdir_fd);
+			ctx->work_dir[0] = '\0';
+			snprintf(err, errlen,
+			    "SHRINK FFS: nie można utworzyć katalogu kopii: %s",
+			    strerror(ENAMETOOLONG));
+			return -1;
+		}
+		wfd = open(ctx->work_dir,
+		    O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+		if (wfd < 0 || fstat(wfd, &wst) != 0 || !S_ISDIR(wst.st_mode) ||
+		    wst.st_dev != bst_dir.st_dev || wst.st_uid != geteuid() ||
+		    (wst.st_mode & 0777) != 0700 ||
+		    fstatfs(wfd, &wsfs) != 0 ||
+		    memcmp(&wsfs.f_fsid, &bsfs.f_fsid, sizeof wsfs.f_fsid) != 0 ||
+		    realpath(ctx->work_dir, wresolved) == NULL ||
+		    strcmp(wresolved, ctx->work_dir) != 0) {
+			if (wfd >= 0)
+				close(wfd);
+			(void)unlinkat(bdir_fd, wname, AT_REMOVEDIR);
+			close(bdir_fd);
+			ctx->work_dir[0] = '\0';
+			snprintf(err, errlen,
+			    "SHRINK FFS: ścieżka katalogu kopii zmieniła się "
+			    "w trakcie walidacji (%s); przerwano przed "
+			    "zmianami", clean_bdir);
+			return -1;
+		}
+		close(wfd);
+		close(bdir_fd);
 	}
 	snprintf(ctx->mntdir, sizeof ctx->mntdir, "%s/mnt", ctx->work_dir);
 	snprintf(ctx->dump_path, sizeof ctx->dump_path, "%s/backup.dump",

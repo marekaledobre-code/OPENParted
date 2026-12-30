@@ -903,16 +903,63 @@ ffs_shrink_recovery_tests(void)
 		    sizeof err) != 0 && preserved[0] == '\0',
 		    "ffs-sim: backup na zmniejszanym urządzeniu blokowym odrzucony przed zmianami");
 	}
-	/* Błąd po zapisie na symlinku do trwałego katalogu zachowuje dump pod wskazaną ścieżką */
+	/* Błąd po zapisie na symlinku do trwałego katalogu zachowuje dump pod kanoniczną ścieżką (odporną na podmianę symlinku) */
 	memset(&sim, 0, sizeof sim);
 	sim.fail_at = "newfs";
 	check(pm_ffs_shrink_run_simulated(link_persist, "/dev/rsd9a",
 	    "/dev/sd9a", 1, 64ULL << 20, 32ULL << 20, 4ULL << 20, &hooks,
 	    preserved, sizeof preserved, err, sizeof err) != 0 &&
-	    strncmp(preserved, link_persist, strlen(link_persist)) == 0 &&
+	    strncmp(preserved, real_persist, strlen(real_persist)) == 0 &&
 	    stat(preserved, &st) == 0 && strstr(err, preserved) != NULL,
-	    "ffs-sim: awaria przy symlinku do trwałego katalogu zachowuje dump dokładnie pod wskazaną ścieżką");
+	    "ffs-sim: awaria przy symlinku do trwałego katalogu zachowuje dump pod kanoniczną ścieżką bez symlinków");
 	cleanup_preserved_dump(preserved);
+
+	/* TOCTOU: współbieżna podmiana symlinku backup_dir <-> /tmp nie może zapisać kopii w /tmp */
+	{
+		char race_link[PATH_MAX], race_tmp[PATH_MAX];
+		pid_t rpid;
+		int iter, escaped_to_tmp = 0, rstatus = 0;
+
+		snprintf(race_link, sizeof race_link, "%s/toctou-bdir", pdir);
+		snprintf(race_tmp, sizeof race_tmp, "%s/toctou-bdir.tmp", pdir);
+		(void)unlink(race_link);
+		(void)unlink(race_tmp);
+		(void)symlink(real_persist, race_link);
+		rpid = fork();
+		if (rpid == 0) {
+			int k;
+
+			for (k = 0; k < 400; k++) {
+				(void)unlink(race_tmp);
+				if (symlink((k & 1) ? "/tmp" : real_persist,
+				    race_tmp) == 0)
+					(void)rename(race_tmp, race_link);
+			}
+			_exit(0);
+		}
+		for (iter = 0; iter < 30; iter++) {
+			memset(&sim, 0, sizeof sim);
+			sim.fail_at = "newfs";
+			preserved[0] = '\0';
+			(void)pm_ffs_shrink_run_simulated(race_link,
+			    "/dev/rsd9a", "/dev/sd9a", 1, 64ULL << 20,
+			    32ULL << 20, 4ULL << 20, &hooks, preserved,
+			    sizeof preserved, err, sizeof err);
+			if (preserved[0] != '\0') {
+				if (strncmp(preserved, "/tmp/", 5) == 0 ||
+				    strncmp(preserved, real_persist,
+				    strlen(real_persist)) != 0)
+					escaped_to_tmp = 1;
+				cleanup_preserved_dump(preserved);
+			}
+		}
+		if (rpid > 0)
+			(void)waitpid(rpid, &rstatus, 0);
+		(void)unlink(race_link);
+		(void)unlink(race_tmp);
+		check(rpid > 0 && escaped_to_tmp == 0,
+		    "ffs-sim: TOCTOU podmiana symlinku backup_dir <-> /tmp nigdy nie zapisuje kopii w /tmp");
+	}
 
 	/* 3a. Błąd dump (przed zmianami destrukcyjnymi) */
 	memset(&sim, 0, sizeof sim);

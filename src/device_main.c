@@ -102,10 +102,13 @@ main(int argc, char **argv)
 				    perr, sizeof perr) == 0) {
 					char rbd[PATH_MAX];
 
-					unveil(bd, "rwc");
-					if (realpath(bd, rbd) != NULL &&
-					    strcmp(rbd, bd) != 0)
+					if (realpath(bd, rbd) != NULL) {
+						if (strcmp(rbd, bd) != 0)
+							unveil(bd, "r");
 						unveil(rbd, "rwc");
+					} else {
+						unveil(bd, "rwc");
+					}
 				}
 			}
 		}
