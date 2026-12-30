@@ -443,7 +443,9 @@ sim_run_tool(char *const argv[], const char *cwd, char *out, size_t outlen,
 	if (strcmp(tool, "/sbin/mount") == 0) {
 		const char *mnt = argv[1][1] == 'r' ? argv[5] : argv[4];
 		strlcpy(st->last_mnt, mnt, sizeof st->last_mnt);
-		if (st->fail_at != NULL && strcmp(st->fail_at, "mount") == 0) {
+		if (st->fail_at != NULL &&
+		    (strcmp(st->fail_at, "mount") == 0 ||
+		    (strcmp(st->fail_at, "mount_rw") == 0 && argv[1][1] != 'r'))) {
 			snprintf(err, errlen, "symulowany błąd mount");
 			return -1;
 		}
@@ -992,18 +994,32 @@ ffs_shrink_recovery_tests(void)
 	    "ffs-sim: błąd zapisu tablicy zgłasza nieznany stan tablicy");
 	cleanup_preserved_dump(preserved);
 
-	/* 3d. Błąd newfs -> kopia zachowana */
+	/* 3d. Błąd newfs -> stan NEWFS_STARTED (niepewny/częściowy), kopia zachowana */
 	memset(&sim, 0, sizeof sim);
 	sim.fail_at = "newfs";
 	check(pm_ffs_shrink_run_simulated(pdir, "/dev/rsd9a", "/dev/sd9a",
 	    1, 64ULL << 20, 32ULL << 20, 4ULL << 20, &hooks, preserved,
 	    sizeof preserved, err, sizeof err) != 0 &&
 	    preserved[0] != '\0' && stat(preserved, &st) == 0 &&
-	    strstr(err, preserved) != NULL,
-	    "ffs-sim: błąd newfs zachowuje kopię dump");
-	check(strstr(err, "tablica partycji zapisana; nowy FFS nieutworzony") != NULL &&
-	    strstr(err, "nieznanym stanie") == NULL,
-	    "ffs-sim: po udanym zapisie tablicy stan przechodzi w TABLE_WRITTEN");
+	    strstr(err, preserved) != NULL &&
+	    strstr(err, "brak automatycznego cofania") != NULL,
+	    "ffs-sim: błąd newfs zachowuje kopię dump i podaje ścieżkę odzyskiwania");
+	check(strstr(err, "newfs rozpoczęty; stan nowego FFS niepewny") != NULL &&
+	    strstr(err, "nieuruchomiony") == NULL &&
+	    strstr(err, "nieutworzony") == NULL,
+	    "ffs-sim: błąd newfs zgłasza NEWFS_STARTED (możliwy częściowy zapis, nie 'nieuruchomiony')");
+	cleanup_preserved_dump(preserved);
+
+	/* 3d2. Błąd mount RW po udanym newfs -> stan NEWFS_DONE (restore nieuruchomiony) */
+	memset(&sim, 0, sizeof sim);
+	sim.fail_at = "mount_rw";
+	check(pm_ffs_shrink_run_simulated(pdir, "/dev/rsd9a", "/dev/sd9a",
+	    1, 64ULL << 20, 32ULL << 20, 4ULL << 20, &hooks, preserved,
+	    sizeof preserved, err, sizeof err) != 0 &&
+	    preserved[0] != '\0' && stat(preserved, &st) == 0 &&
+	    strstr(err, preserved) != NULL &&
+	    strstr(err, "newfs zakończony pomyślnie; pusty FFS utworzony, restore nieuruchomiony") != NULL,
+	    "ffs-sim: błąd mount RW po newfs zgłasza NEWFS_DONE (restore nieuruchomiony) i zachowuje dump");
 	cleanup_preserved_dump(preserved);
 
 	/* 3e. Błąd restore (bez -y) -> kopia zachowana, mnt odmontowany */
@@ -1014,8 +1030,9 @@ ffs_shrink_recovery_tests(void)
 	    sizeof preserved, err, sizeof err) != 0 &&
 	    sim.saw_restore_no_y == 1 && sim.umount_calls >= 2 &&
 	    preserved[0] != '\0' && stat(preserved, &st) == 0 &&
-	    strstr(err, preserved) != NULL,
-	    "ffs-sim: restore bez -y przy błędzie zachowuje dump i odmontowuje mnt");
+	    strstr(err, preserved) != NULL &&
+	    strstr(err, "restore rozpoczęty, ale nieukończony") != NULL,
+	    "ffs-sim: restore bez -y przy błędzie zgłasza RESTORE_STARTED, zachowuje dump i odmontowuje mnt");
 	cleanup_preserved_dump(preserved);
 
 	/* 3f. Ostrzeżenie błędu odczytu z restore mimo kodu wyjścia 0 */
@@ -1029,14 +1046,15 @@ ffs_shrink_recovery_tests(void)
 	    "ffs-sim: ostrzeżenie read error w restore (exit 0) odrzucone i dump zachowany");
 	cleanup_preserved_dump(preserved);
 
-	/* 3g. Błąd niezależnego fsck_ffs -fn -> kopia zachowana */
+	/* 3g. Błąd niezależnego fsck_ffs -fn -> stan RESTORED, kopia zachowana */
 	memset(&sim, 0, sizeof sim);
 	sim.fail_at = "fsck";
 	check(pm_ffs_shrink_run_simulated(pdir, "/dev/rsd9a", "/dev/sd9a",
 	    1, 64ULL << 20, 32ULL << 20, 4ULL << 20, &hooks, preserved,
 	    sizeof preserved, err, sizeof err) != 0 &&
-	    preserved[0] != '\0' && stat(preserved, &st) == 0,
-	    "ffs-sim: błąd fsck_ffs -fn zachowuje kopię dump");
+	    preserved[0] != '\0' && stat(preserved, &st) == 0 &&
+	    strstr(err, "odtwarzanie zakończone, ale weryfikacja integralności/SHA-256 nie powiodła się") != NULL,
+	    "ffs-sim: błąd fsck_ffs -fn zgłasza RESTORED i zachowuje kopię dump");
 	cleanup_preserved_dump(preserved);
 
 	/* 3h. Zły rozmiar FFS po restore -> kopia zachowana */
@@ -1060,14 +1078,15 @@ ffs_shrink_recovery_tests(void)
 	    "ffs-sim: niezgodny SHA-256 po restore zachowuje kopię dump");
 	cleanup_preserved_dump(preserved);
 
-	/* 3j. Błąd końcowej weryfikacji granic (reload) -> kopia nadal zachowana */
+	/* 3j. Błąd końcowej weryfikacji granic (reload) -> stan VERIFIED, kopia nadal zachowana */
 	memset(&sim, 0, sizeof sim);
 	sim.fail_at = "reload";
 	check(pm_ffs_shrink_run_simulated(pdir, "/dev/rsd9a", "/dev/sd9a",
 	    1, 64ULL << 20, 32ULL << 20, 4ULL << 20, &hooks, preserved,
 	    sizeof preserved, err, sizeof err) != 0 &&
-	    preserved[0] != '\0' && stat(preserved, &st) == 0,
-	    "ffs-sim: błąd weryfikacji granic (reload) zachowuje kopię dump");
+	    preserved[0] != '\0' && stat(preserved, &st) == 0 &&
+	    strstr(err, "pełna weryfikacja danych zakończona pomyślnie") != NULL,
+	    "ffs-sim: błąd weryfikacji granic (reload) zgłasza VERIFIED i zachowuje kopię dump");
 	cleanup_preserved_dump(preserved);
 
 	/* 3k. Pełny sukces -> czasy symlinków przywrócone przed umount, dump usunięty */

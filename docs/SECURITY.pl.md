@@ -44,7 +44,7 @@ Przed pierwszym zapisem `pm-device-backend`:
   - Wykonuje migawkę RO drzewa (SHA-256 plików + hierarchia, uprawnienia, UID/GID, flagi BSD `st_flags`, symlinki, hardlinki, mtime, węzły specjalne), tworzy `backup.dump` z `fsync()`, weryfikuje go przez pełny odczyt SHA-256 i `restore -t` oraz zapisuje `backup.info`.
   - Uruchamia `restore -r` **bez `-y`** i sprawdza wyjście pod kątem ostrzeżeń o błędach odczytu nawet przy kodzie wyjścia 0.
   - Wykonuje niezależne `fsck_ffs -fn`, kontrolę rozmiaru FFS, ponowny montaż RO z porównaniem SHA-256 i metadanych oraz `pm_verify_reload` **przed** usunięciem kopii `backup.dump`.
-  - Po awarii zachowuje `backup.dump` i `backup.info`, raportuje rzeczywisty stan i dokładną ścieżkę kopii oraz nigdy nie deklaruje fikcyjnego rollbacku.
+  - Po awarii zachowuje `backup.dump` i `backup.info`, raportuje rzeczywisty stan (`TABLE_WRITING`, `TABLE_WRITTEN`, `NEWFS_STARTED`, `NEWFS_DONE`, `RESTORE_STARTED`, `RESTORED`, `VERIFIED`) i dokładną kanoniczną ścieżkę kopii z `partial=1` oraz nigdy nie deklaruje fikcyjnego rollbacku.
 - **Polityka timeoutów:** narzędzia tylko do odczytu mają ograniczony timeout bezczynności (`SIGTERM` przed `SIGKILL`); narzędzia modyfikujące/zapisujące **nie są automatycznie zabijane `SIGKILL`** przy ciszy stdout/stderr.
 - **Audyt źródeł (`tests/audit_source.sh`):** przed kontrolami statycznymi usuwane są komentarze C (brak fałszywych PASS z komentarzy), a dodatkowo kontrole `[binary/nm]` weryfikują brak zakazanych symboli (`system`, `popen`, `execl*`, `execvp*`, `posix_spawn`, `getpass`, `readpassphrase`, `ioctl`, `pwrite`, `open`) bezpośrednio w skompilowanych plikach obiektowych `build/*.o`.
 

@@ -211,6 +211,26 @@ main(void)
 		    strcmp(pm_tr("Wybierz trwały katalog poza /tmp i /var/tmp…"),
 		    "Choose a persistent directory outside /tmp and /var/tmp…") != 0)
 			return 24;
+		snprintf(left_msg, sizeof left_msg,
+		    "SHRINK FFS nie powiódł się (EIO); stan: "
+		    "newfs rozpoczęty; stan nowego FFS niepewny (możliwy częściowy zapis); "
+		    "brak automatycznego cofania — zweryfikowana kopia dump "
+		    "zachowana w /mnt/backup/backup.dump");
+		pm_tr_buffer(left_msg, sizeof left_msg);
+		if (strcmp(left_msg,
+		    "SHRINK FFS failed (EIO); state: "
+		    "newfs started; new FFS state uncertain (write may be partial); "
+		    "no automatic rollback — verified dump copy preserved in "
+		    "/mnt/backup/backup.dump") != 0 ||
+		    strcmp(pm_tr("tablica partycji zapisana; newfs nieuruchomiony"),
+		    "partition table written; newfs not started") != 0 ||
+		    strcmp(pm_tr("newfs zakończony pomyślnie; pusty FFS utworzony, restore nieuruchomiony"),
+		    "newfs completed successfully; empty FFS created, restore not started") != 0 ||
+		    strcmp(pm_tr("restore rozpoczęty, ale nieukończony; stan odtworzonych danych częściowy lub niepewny"),
+		    "restore started but incomplete; restored data state is partial or uncertain") != 0 ||
+		    strcmp(pm_tr("pełna weryfikacja danych zakończona pomyślnie, ale ponowny odczyt granic nie powiódł się"),
+		    "full data verification completed successfully, but re-reading boundaries failed") != 0)
+			return 25;
 	}
 	if (pm_language_save(PM_LANG_PL) != 0)
 		return 4;

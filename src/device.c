@@ -2662,13 +2662,17 @@ ffs_shrink_stage_state(PmFfsShrinkStage stage)
 		return "tablica partycji w nieznanym stanie (możliwy częściowy zapis); "
 		    "newfs nieuruchomiony";
 	case PM_FFS_STAGE_TABLE_WRITTEN:
-		return "tablica partycji zapisana; nowy FFS nieutworzony";
+		return "tablica partycji zapisana; newfs nieuruchomiony";
+	case PM_FFS_STAGE_NEWFS_STARTED:
+		return "newfs rozpoczęty; stan nowego FFS niepewny (możliwy częściowy zapis)";
 	case PM_FFS_STAGE_NEWFS_DONE:
-		return "utworzono pusty FFS (newfs); odtwarzanie nieukończone";
+		return "newfs zakończony pomyślnie; pusty FFS utworzony, restore nieuruchomiony";
+	case PM_FFS_STAGE_RESTORE_STARTED:
+		return "restore rozpoczęty, ale nieukończony; stan odtworzonych danych częściowy lub niepewny";
 	case PM_FFS_STAGE_RESTORED:
 		return "odtwarzanie zakończone, ale weryfikacja integralności/SHA-256 nie powiodła się";
 	case PM_FFS_STAGE_VERIFIED:
-		return "dane zweryfikowane, ale ponowny odczyt granic nie powiódł się";
+		return "pełna weryfikacja danych zakończona pomyślnie, ale ponowny odczyt granic nie powiódł się";
 	default:
 		return "operacja przerwana przed pełną weryfikacją";
 	}
@@ -3109,12 +3113,13 @@ ffs_shrink_restore_and_verify_ctx(PmFfsShrinkCtx *ctx,
 	snprintf(fver, sizeof fver, "%d", ctx->ffs2 ? 2 : 1);
 	snprintf(symtab, sizeof symtab, "%s/restoresymtable", ctx->mntdir);
 
-	/* 1. newfs */
+	/* 1. newfs — ustawiamy NEWFS_STARTED przed startem zapisu na partycji */
 	argv[0] = (char *)"/sbin/newfs";
 	argv[1] = (char *)"-O";
 	argv[2] = fver;
 	argv[3] = ctx->partpath;
 	argv[4] = NULL;
+	ctx->stage = PM_FFS_STAGE_NEWFS_STARTED;
 	if (ffs_shrink_run_tool_dispatch(hooks, argv, NULL, NULL, 0, err,
 	    errlen) != 0)
 		return -1;
@@ -3137,6 +3142,7 @@ ffs_shrink_restore_and_verify_ctx(PmFfsShrinkCtx *ctx,
 	argv[2] = (char *)"-f";
 	argv[3] = ctx->dump_path;
 	argv[4] = NULL;
+	ctx->stage = PM_FFS_STAGE_RESTORE_STARTED;
 	if (ffs_shrink_run_tool_dispatch(hooks, argv, ctx->mntdir, rout,
 	    sizeof rout, err, errlen) != 0)
 		return -1;

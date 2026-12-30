@@ -54,7 +54,7 @@ This document describes the currently implemented resize and move behavior in OP
 - **No fake automatic rollback:** If any step fails after `backup.dump` is verified (partition table write, `newfs`, `restore`, `fsck_ffs -fn`, SHA-256/metadata check, or final reload), OPENParted does **not** perform blind destructive auto-rollback and does **not** delete `backup.dump` or `backup.info`.
 - **Failure reporting:** The backend unmounts any temporary mount point, preserves `backup.dump` and `backup.info` on disk, and reports:
   1. the exact failing step and error reason,
-  2. the real state of the partition table and filesystem,
+  2. the real state of the partition table and filesystem (distinguishing table write in progress, table written before `newfs`, `newfs` started / partial, `newfs` completed before `restore`, `restore` started / incomplete, `restore` completed with verification failure, and full verification completed with reload failure),
   3. the exact path of the preserved `backup.dump` file (alongside `backup.info` containing the dump SHA-256 and manual recovery command).
 
 ## 5. Timeouts and Cancellation Policy
