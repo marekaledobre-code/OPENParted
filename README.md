@@ -1,4 +1,18 @@
 # OPENParted 0.6.2
+A native graphical partition manager for OpenBSD, designed for real-world disk management across multiple operating systems and filesystems.
+## What's new in v0.6.2
+This release marks a major milestone in OPENParted development:
+
+- **Grow left** — expand supported partitions using free space before the partition through an integrated MOVE + GROW operation.
+- **FreeBSD UFS1/UFS2 hardening** — filesystem validation before GPT modifications.
+- **Live operation progress** — real percentages, transfer speeds, elapsed time and operation stages where available.
+- **Improved graphical interface** — movable dialogs and intuitive resize direction controls.
+- **Physical disk verification** — successful FreeBSD UFS2, OpenBSD FFS and NTFS resize operations on real hardware.
+- **Extended regression tests** — improved filesystem and partition geometry validation.
+
+**[View OPENParted v0.6.2 release notes and download source code](https://github.com/marekaledobre-code/OPENParted/releases/tag/v0.6.2)**
+
+---
 
 > [!NOTE]
 > **Latest development work:** The [`optimize-0.6`](https://github.com/marekaledobre-code/OPENParted/tree/optimize-0.6) branch contains the latest development work and fixes, but it is an experimental version intended for testing.
