@@ -332,11 +332,11 @@ check_prerequisites() {
 	if [ -x "$REPO/bin/pm-device-backend" ]; then
 		_ver=$("$REPO/bin/pm-device-backend" --version 2>/dev/null || true)
 		case "$_ver" in
-			*0.6.0*)
+			*0.6.1*)
 				echo "PREQ OK   pm-device-backend version: $_ver"
 				;;
 			*)
-				echo "PREQ FAIL pm-device-backend version mismatch: '${_ver:-unknown}' (expected 0.6.0)"
+				echo "PREQ FAIL pm-device-backend version mismatch: '${_ver:-unknown}' (expected 0.6.1)"
 				_fail=1
 				;;
 		esac

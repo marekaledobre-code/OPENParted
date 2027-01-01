@@ -1,8 +1,8 @@
-# RESIZE, MOVE, GROW, SHRINK i RESIZE LEFT (0.6.0)
+# RESIZE, MOVE, GROW, SHRINK i RESIZE LEFT (0.6.1)
 
 *Wersja angielska: [RESIZE.md](RESIZE.md)*
 
-Dokument opisuje bieżące zachowanie operacji zmiany rozmiaru i przenoszenia partycji w OPENParted `0.6.0` na OpenBSD 8.0 amd64: kolejność etapów, weryfikację, zasady odzyskiwania i znane ograniczenia. Opisy odpowiadają rzeczywistemu kodowi i wykonanym testom; ścieżki niezweryfikowane sprzętowo są wyraźnie zaznaczone.
+Dokument opisuje bieżące zachowanie operacji zmiany rozmiaru i przenoszenia partycji w OPENParted `0.6.1` na OpenBSD 8.0 amd64: kolejność etapów, weryfikację, zasady odzyskiwania i znane ograniczenia. Opisy odpowiadają rzeczywistemu kodowi i wykonanym testom; ścieżki niezweryfikowane sprzętowo są wyraźnie zaznaczone.
 
 ## 1. Macierz obsługiwanych systemów plików
 

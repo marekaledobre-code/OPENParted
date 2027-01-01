@@ -1,8 +1,8 @@
-# OPENParted Security Model (0.6.0)
+# OPENParted Security Model (0.6.1)
 
 *Polish version: [SECURITY.pl.md](SECURITY.pl.md)*
 
-This document describes the privilege boundaries, integrity checks, memory-safety fixes, recovery guarantees, and accepted limitations of OPENParted `0.6.0` on OpenBSD 8.0 amd64. It does not replace a formal independent security audit.
+This document describes the privilege boundaries, integrity checks, memory-safety fixes, recovery guarantees, and accepted limitations of OPENParted `0.6.1` on OpenBSD 8.0 amd64. It does not replace a formal independent security audit.
 
 ## 1. Privilege Separation & Sandboxing
 

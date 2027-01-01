@@ -1,8 +1,8 @@
-# RESIZE, MOVE, GROW, SHRINK, and RESIZE LEFT (0.6.0)
+# RESIZE, MOVE, GROW, SHRINK, and RESIZE LEFT (0.6.1)
 
 *Polish version: [RESIZE.pl.md](RESIZE.pl.md)*
 
-This document describes the currently implemented resize and move behavior in OPENParted `0.6.0` on OpenBSD 8.0 amd64, including execution order, verification, recovery rules, and known limitations. Statements below reflect implemented code and executed tests; untested hardware paths are explicitly marked as such.
+This document describes the currently implemented resize and move behavior in OPENParted `0.6.1` on OpenBSD 8.0 amd64, including execution order, verification, recovery rules, and known limitations. Statements below reflect implemented code and executed tests; untested hardware paths are explicitly marked as such.
 
 ## 1. Capability Matrix
 

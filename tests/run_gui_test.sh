@@ -75,7 +75,7 @@ else
 	bad "--help"
 fi
 "$APP" --version >"$OUT/version.log" 2>&1
-if grep -q "0.6.0" "$OUT/version.log"; then
+if grep -q "0.6.1" "$OUT/version.log"; then
 	ok "--version działa"
 else
 	bad "--version"

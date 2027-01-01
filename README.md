@@ -1,4 +1,4 @@
-# OPENParted 0.6.0
+# OPENParted 0.6.1
 
 > [!NOTE]
 > **Latest development work:** The [`optimize-0.6`](https://github.com/marekaledobre-code/OPENParted/tree/optimize-0.6) branch contains the latest development work and fixes, but it is an experimental version intended for testing.
@@ -9,6 +9,10 @@
 OPENParted is an independent open-source project for OpenBSD. It is not an official OpenBSD project.
 
 OPENParted is a native C11 GTK3/Cairo partition manager for OpenBSD. It displays MBR, GPT and OpenBSD disklabel layouts, plans changes in a queue, previews the resulting layout, and applies a validated plan to a disk image or a device through a privileged backend. The GUI runs as a regular user.
+
+## What's new in 0.6.1
+
+- **GUI stability update**: fixed GUI freezing after successful disk operations and improved modal dialog and operation queue handling. Verified on a physical disk under FVWM3 via SSH X11 forwarding.
 
 ## What's new in 0.6.0
 

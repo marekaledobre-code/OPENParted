@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.1 — 2027-01-01
+
+- **GUI stability update**: fixed GUI freezing after successful disk operations and improved modal dialog and operation queue handling. Verified on a physical disk under FVWM3 via SSH X11 forwarding.
+
 ## 0.6.0 — 2026-12-30
 
 - **RESIZE LEFT (single-APPLY `MOVE + GROW`)**: added left-edge partition resize combining data relocation and filesystem growth in a single queued operation and `APPLY`, with unified `0.6.0` versioning and EN/PL GUI messages.
