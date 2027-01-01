@@ -1,8 +1,8 @@
-# RESIZE, MOVE, GROW, SHRINK, and RESIZE LEFT (0.6.1)
+# RESIZE, MOVE, GROW, SHRINK, and RESIZE LEFT (0.6.2)
 
 *Polish version: [RESIZE.pl.md](RESIZE.pl.md)*
 
-This document describes the currently implemented resize and move behavior in OPENParted `0.6.1` on OpenBSD 8.0 amd64, including execution order, verification, recovery rules, and known limitations. Statements below reflect implemented code and executed tests; untested hardware paths are explicitly marked as such.
+This document describes the currently implemented resize and move behavior in OPENParted `0.6.2` on OpenBSD 8.0 amd64, including execution order, verification, recovery rules, and known limitations. Statements below reflect implemented code and executed tests; untested hardware paths are explicitly marked as such.
 
 ## 1. Capability Matrix
 
@@ -13,7 +13,7 @@ This document describes the currently implemented resize and move behavior in OP
 | **FAT16 / FAT32** | **Native in-place** (built-in cluster/FAT check; refuses if occupied clusters lie past target) | **Yes** (built-in FAT resize + BPB update) | **Yes** (`MOVE` + `RESIZE LEFT`) | FAT12 shrink is refused. |
 | **NetBSD FFSv1** (`ffsv1`) | **Native in-place** (`resize_netbsd` + `pm_ffsv1_check_fd` before/after) | **Yes** (`resize_netbsd`) | **Yes** (`MOVE` + `RESIZE LEFT`) | Native tool ported to OpenBSD (`/usr/local/sbin/openparted/resize_netbsd`). |
 | **NetBSD FFSv2** (`ffsv2`) | **Offline migration** (`migrate_bsd_ufs` + `newfs_netbsd` + `fsck_netbsd`) | **Yes** (`resize_netbsd`) | **Yes** (`MOVE` + `RESIZE LEFT`) | Creates smaller verified target image before touching source; verifies SHA-256, metadata, extattr/ACL, and `fsck_netbsd`. |
-| **FreeBSD UFS1 / UFS2** (`ufs1`, `ufs2`) | **Offline migration** (`migrate_bsd_ufs` + `newfs_freebsd` + `fsck_freebsd`) | **Yes** (`growfs_freebsd`) | **Yes** (`MOVE` + `RESIZE LEFT`) | Same offline migration pipeline with `fsck_freebsd`; supports 512 B and 4096 B sectors. |
+| **FreeBSD UFS1 / UFS2** (`ufs1`, `ufs2`) | **Offline migration** (`migrate_bsd_ufs` + `newfs_freebsd` + `fsck_freebsd`) | **Yes** (`growfs_freebsd` with pre-GPT `-N` check and CG `csum` guard) | **Yes** (`MOVE` + `RESIZE LEFT`) | Same offline migration pipeline with `fsck_freebsd`; supports 512 B and 4096 B sectors. |
 | **OpenBSD FFS** (`ffs` on device disklabel `a-p`) | **Backup / recreate** (`dump` → `newfs` → `restore`, device mode only) | **Yes** (`growfs` on unmounted device disklabel) | **MOVE** on disklabel; **RESIZE LEFT** on device | See Sections 3 and 4 for strict workspace, verification, and recovery requirements. Not enabled on image files. |
 | **exFAT / linux-swap** | Refused (no shrink) | **Yes** (built-in grow) | **Yes** (`MOVE` + `RESIZE LEFT`) | Swap shrink on devices refused without independent `swapctl` verification. |
 | **f2fs** | Refused | **Yes** (`resize.f2fs`) | **Yes** | Grow only. |
@@ -60,12 +60,13 @@ This document describes the currently implemented resize and move behavior in OP
 ## 5. Timeouts and Cancellation Policy
 
 - **Read-only operations** (`fdisk`, `disklabel`, `fsck -fn`, `restore -t`, `mount -r`, `ntfsresize -n`) use a bounded inactivity timeout (30 minutes) with `SIGTERM` grace before `SIGKILL`.
-- **Modifying operations** (`dump`, `restore -r`, `newfs`, `growfs`, `mkfs.*`, `resize2fs`, `ntfsresize`, `resize_netbsd`, `growfs_freebsd`, `migrate_bsd_ufs`) are **never automatically killed with `SIGKILL`** due to silent stdout/stderr. Instead, the backend polls `waitpid(WNOHANG)` periodically and emits honest elapsed-time/stage heartbeats (`PMHEARTBEAT`) without fake percentage progress.
+- **Modifying operations** (`dump`, `restore -r`, `newfs`, `growfs`, `mkfs.*`, `resize2fs`, `ntfsresize`, `resize_netbsd`, `growfs_freebsd`, `migrate_bsd_ufs`) are **never automatically killed with `SIGKILL`** due to silent stdout/stderr. Instead, the backend (`device.c` and `image.c`) polls `waitpid(WNOHANG)` and emits `PMHEARTBEAT` at tool start (`0s`) and every 5 seconds on a monotonic clock (including during active subprocess output), reporting real stage and elapsed time without fake percentages or ETA. `PMMOVE` reports real percentage and MiB/s during `MOVE`/`SHIFT` (and `RESIZE LEFT` stage 1/2 `MOVE`), while `PMFORMAT` reports real percentage where available; `RESIZE LEFT` stage 2/2 (`GROW`) transitions directly to `PMHEARTBEAT` stage reporting.
 - **Safe cancellation points:** An operation can be cancelled safely only **before** destructive writes begin (during planning, pre-checks, or before partition-table/filesystem modification). GUI does not offer unconditional `SIGKILL` during active disk writes.
 
 ## 6. Tested Scope & Known Limitations
 
-- **Verified by automated tests:** image-backed `make test`, `make move-test`, `make resize-left-test`, `make bsd-shrink-test` (512 B and 4096 B sectors, sparse images up to 2 TiB), simulated multi-stage OpenBSD FFS shrink failure tests (space exhaustion, dump, `restore -t`, table write, `newfs`, `restore` without `-y`, warning-on-exit-0, `fsck_ffs -fn`, size mismatch, 1-byte SHA-256 corruption, metadata/flags/symlink/hardlink/mtime mismatches, reload failure), and read-only real-disk discovery (`sd0`/`sd1`).
+- **Verified by automated tests:** image-backed `make test`, `make move-test`, `make resize-left-test`, `make freebsd-grow-test`, `make bsd-shrink-test` (512 B and 4096 B sectors, sparse images up to 2 TiB), simulated multi-stage OpenBSD FFS shrink failure tests (space exhaustion, dump, `restore -t`, table write, `newfs`, `restore` without `-y`, warning-on-exit-0, `fsck_ffs -fn`, size mismatch, 1-byte SHA-256 corruption, metadata/flags/symlink/hardlink/mtime mismatches, reload failure), and read-only real-disk discovery (`sd0`/`sd1`).
+- **Operator physical hardware tests on ADATA `sd1` (0.6.2, 2027-01-01):** rejected invalid `GROW` on `GPT6` before GPT write; completed `SHRINK` and `GROW` on `GPT8` (FreeBSD UFS2), `RESIZE LEFT` on `GPT8` (`44.5 → 54.1 GiB`), `SHRINK` on `sd1a` (`24.7 → 10.4 GiB`), `GROW` on `sd1a` (to `15.1 GiB`), `CREATE`, `DELETE`, and `FORMAT`, NTFS `CREATE`/`FORMAT`/`GROW` on `GPT8` to `55.5 GiB` (with live `ntfsresize` progress reporting), and verified movable dialogs and clear Resize direction/ON-OFF controls under FreeBSD/FVWM3 via SSH X11.
 - **Hardware tests reported by operator on `sd1` (0.6.0):** NetBSD FFSv2 shrink (`39.3 → 29.8 GiB`), FreeBSD UFS2 shrink (`54.1 → 39.8 GiB`), and FreeBSD UFS2 re-grow (`44.5 GiB`) passed program-side verification; on 2026-12-28 on physical ADATA `sd1`, OpenBSD partition SHRINK, partition moves, and `GPT 7` (`ffsv2`) GROW to `37,081,841,664 B` completed with GUI write and post-apply verification confirmation (independent offline `fsck` was not run separately on physical `sd1`).
 - **Remaining limitations:**
   - Multi-operation device plans are not atomic across power loss; interruptions after writes begin leave a reported partial state (`partial=1`).

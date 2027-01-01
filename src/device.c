@@ -66,6 +66,17 @@ device_format_progress(unsigned stage, unsigned percent, void *arg)
 	fflush(stderr);
 }
 
+static void
+device_tool_heartbeat(uint64_t elapsed_sec, const char *tool, void *arg)
+{
+	(void)arg;
+	fprintf(stderr, "PMHEARTBEAT %llu %s %s\n",
+	    (unsigned long long)elapsed_sec,
+	    tool != NULL && tool[0] != '\0' ? tool : "tool",
+	    apply_stage[0] ? apply_stage : "operacja");
+	fflush(stderr);
+}
+
 static uint64_t
 monotonic_ms(void)
 {
@@ -133,7 +144,7 @@ pm_device_run_tool_ex(char *const argv[], const char *cwd, PmToolClass tclass,
 	int reaped = 0, hb_ms;
 	pid_t pid;
 	size_t used = 0, ring_cap = outlen > 1 ? outlen - 1 : 0;
-	uint64_t start_ms, last_io_ms, last_warn_sec = 0;
+	uint64_t start_ms, last_io_ms, last_hb_ms, last_warn_sec = 0;
 	const char *tbase;
 
 	*exit_status = -128;
@@ -175,7 +186,12 @@ pm_device_run_tool_ex(char *const argv[], const char *cwd, PmToolClass tclass,
 		_exit(127);
 	}
 	close(pipefd[1]);
-	start_ms = last_io_ms = monotonic_ms();
+	start_ms = last_io_ms = last_hb_ms = monotonic_ms();
+	if (tclass == PM_TOOL_MODIFYING) {
+		fprintf(stderr, "PMHEARTBEAT 0 %s %s\n",
+		    tbase, apply_stage[0] ? apply_stage : "operacja");
+		fflush(stderr);
+	}
 	for (;;) {
 		struct pollfd pfd = { .fd = pipefd[0], .events = POLLIN };
 		char drain[4096];
@@ -235,12 +251,22 @@ pm_device_run_tool_ex(char *const argv[], const char *cwd, PmToolClass tclass,
 					    tbase,
 					    apply_stage[0] ? apply_stage : "operacja");
 				}
+				last_hb_ms = now_ms;
 				fflush(stderr);
 			}
 			continue;
 		}
 		last_io_ms = monotonic_ms();
 		last_warn_sec = 0;
+		if (tclass == PM_TOOL_MODIFYING &&
+		    last_io_ms >= last_hb_ms + (uint64_t)hb_ms) {
+			last_hb_ms = last_io_ms;
+			fprintf(stderr, "PMHEARTBEAT %llu %s %s\n",
+			    (unsigned long long)(last_io_ms >= start_ms ?
+			    (last_io_ms - start_ms) / 1000ULL : 0),
+			    tbase, apply_stage[0] ? apply_stage : "operacja");
+			fflush(stderr);
+		}
 		if (keep_tail && ring_cap > 0) {
 			n = read(pipefd[0], drain, sizeof drain);
 			if (n < 0 && errno == EINTR)
@@ -3590,6 +3616,38 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 		close(fd);
 		return 5;
 	}
+	for (i = 0; i < dp.plan.count; i++) {
+		const PmOperation *go = &dp.plan.ops[i];
+		PmPartition *old = NULL, *np = NULL;
+		char gletter = '\0';
+
+		if (!((go->kind == PM_OP_RESIZE && go->grow_fs) ||
+		    go->kind == PM_OP_GROWFS))
+			continue;
+		(void)find_part(current.parts, current.part_count,
+		    go->target_id, &old);
+		(void)find_part(final.parts, final.part_count,
+		    go->target_id, &np);
+		if (old == NULL || np == NULL || np->size <= old->size)
+			continue;
+		if (strcasecmp(old->fs, "ufs1") != 0 &&
+		    strcasecmp(old->fs, "ufs2") != 0)
+			continue;
+		snprintf(apply_stage, sizeof apply_stage,
+		    "walidacja superbloku UFS przed zapisem tablicy");
+		if (pm_device_resolve_letter(&current, old, &gletter,
+		    err, errlen) != 0 ||
+		    pm_device_part_path(dp.device, gletter, partpath,
+		    sizeof partpath) != 0 ||
+		    pm_external_grow_check(partpath, old->fs, np->size, 0,
+		    err, errlen) != 0) {
+			pm_disk_free(&current);
+			pm_disk_free(&final);
+			(void)write_result(plan_path, owner, 0, err);
+			close(fd);
+			return 5;
+		}
+	}
 	{
 		int left_resize = pm_plan_has_left_resize(&current, &dp.plan);
 
@@ -3624,6 +3682,7 @@ pm_device_apply(const char *plan_path, int check_only, char *err,
 	/* All shrink work happens before the partition table. Failure after
 	 * resize starts is partial, even if the table is unchanged. */
 	pm_format_set_progress(device_format_progress, NULL);
+	pm_tool_set_heartbeat(device_tool_heartbeat, NULL);
 	for (i = 0; i < dp.plan.count; i++) {
 		const PmOperation *ro = &dp.plan.ops[i];
 		PmPartition *old = NULL, *np = NULL;

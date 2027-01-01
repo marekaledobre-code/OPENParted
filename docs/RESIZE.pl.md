@@ -1,8 +1,8 @@
-# RESIZE, MOVE, GROW, SHRINK i RESIZE LEFT (0.6.1)
+# RESIZE, MOVE, GROW, SHRINK i RESIZE LEFT (0.6.2)
 
 *Wersja angielska: [RESIZE.md](RESIZE.md)*
 
-Dokument opisuje bieżące zachowanie operacji zmiany rozmiaru i przenoszenia partycji w OPENParted `0.6.1` na OpenBSD 8.0 amd64: kolejność etapów, weryfikację, zasady odzyskiwania i znane ograniczenia. Opisy odpowiadają rzeczywistemu kodowi i wykonanym testom; ścieżki niezweryfikowane sprzętowo są wyraźnie zaznaczone.
+Dokument opisuje bieżące zachowanie operacji zmiany rozmiaru i przenoszenia partycji w OPENParted `0.6.2` na OpenBSD 8.0 amd64: kolejność etapów, weryfikację, zasady odzyskiwania i znane ograniczenia. Opisy odpowiadają rzeczywistemu kodowi i wykonanym testom; ścieżki niezweryfikowane sprzętowo są wyraźnie zaznaczone.
 
 ## 1. Macierz obsługiwanych systemów plików
 
@@ -13,7 +13,7 @@ Dokument opisuje bieżące zachowanie operacji zmiany rozmiaru i przenoszenia pa
 | **FAT16 / FAT32** | **Natywny in-place** (wbudowana kontrola klastrów/FAT; odmowa przy zajętych klastrach za celem) | **Tak** (wbudowany GROW FAT + BPB) | **Tak** (`MOVE` + `RESIZE LEFT`) | Zmniejszanie FAT12 jest odrzucane. |
 | **NetBSD FFSv1** (`ffsv1`) | **Natywny in-place** (`resize_netbsd` + `pm_ffsv1_check_fd` przed/po) | **Tak** (`resize_netbsd`) | **Tak** (`MOVE` + `RESIZE LEFT`) | Portowany `/usr/local/sbin/openparted/resize_netbsd`. |
 | **NetBSD FFSv2** (`ffsv2`) | **Migracja offline** (`migrate_bsd_ufs` + `newfs_netbsd` + `fsck_netbsd`) | **Tak** (`resize_netbsd`) | **Tak** (`MOVE` + `RESIZE LEFT`) | Tworzy mniejszy FS, weryfikuje SHA-256, metadane, extattr/ACL i `fsck_netbsd` przed nadpisaniem źródła. |
-| **FreeBSD UFS1 / UFS2** (`ufs1`, `ufs2`) | **Migracja offline** (`migrate_bsd_ufs` + `newfs_freebsd` + `fsck_freebsd`) | **Tak** (`growfs_freebsd`) | **Tak** (`MOVE` + `RESIZE LEFT`) | Ten sam potok migracji z `fsck_freebsd`; obsługa sektorów 512 B i 4096 B. |
+| **FreeBSD UFS1 / UFS2** (`ufs1`, `ufs2`) | **Migracja offline** (`migrate_bsd_ufs` + `newfs_freebsd` + `fsck_freebsd`) | **Tak** (`growfs_freebsd` z walidacją `-N` przed GPT i ochroną granicy CG dla `csum`) | **Tak** (`MOVE` + `RESIZE LEFT`) | Ten sam potok migracji z `fsck_freebsd`; obsługa sektorów 512 B i 4096 B. |
 | **OpenBSD FFS** (`ffs` na disklabel urządzenia `a-p`) | **Kopia / odtworzenie** (`dump` → `newfs` → `restore`, tylko urządzenie) | **Tak** (`growfs` na niezamontowanej partycji) | **MOVE** na disklabel; **RESIZE LEFT** na urządzeniu | Szczegóły katalogu roboczego, weryfikacji i odzyskiwania w sekcjach 3–4. Wyłączone na plikach obrazów. |
 | **exFAT / linux-swap** | Odmowa | **Tak** (wbudowany GROW) | **Tak** (`MOVE` + `RESIZE LEFT`) | Zmniejszanie swap na urządzeniu zablokowane bez niezależnej kontroli `swapctl`. |
 | **f2fs** | Odmowa | **Tak** (`resize.f2fs`) | **Tak** | Tylko GROW. |
@@ -54,11 +54,12 @@ Dokument opisuje bieżące zachowanie operacji zmiany rozmiaru i przenoszenia pa
 ## 5. Limity czasu i bezpieczne przerywanie
 
 - **Operacje odczytu** (`fdisk`, `disklabel`, `fsck -fn`, `restore -t`, `mount -r`, `ntfsresize -n`) mają ograniczony timeout bezczynności (30 min) z łagodnym `SIGTERM` przed `SIGKILL`.
-- **Operacje modyfikujące** (`dump`, `restore -r`, `newfs`, `growfs`, `mkfs.*`, `resize2fs`, `ntfsresize`, `resize_netbsd`, `growfs_freebsd`, `migrate_bsd_ufs`) **nie są zabijane automatycznym `SIGKILL`** z powodu ciszy na stdout/stderr. Backend okresowo sprawdza `waitpid(WNOHANG)` i raportuje rzeczywisty upływ czasu oraz etap (`PMHEARTBEAT`) bez fikcyjnych procentów.
+- **Operacje modyfikujące** (`dump`, `restore -r`, `newfs`, `growfs`, `mkfs.*`, `resize2fs`, `ntfsresize`, `resize_netbsd`, `growfs_freebsd`, `migrate_bsd_ufs`) **nie są zabijane automatycznym `SIGKILL`** z powodu ciszy na stdout/stderr. Backend (`device.c` i `image.c`) emituje `PMHEARTBEAT` przy starcie narzędzia (`0s`) oraz co 5 sekund wg zegara monotonicznego (również podczas aktywnego wyjścia podprocesu), prezentując rzeczywisty etap i czas pracy bez fikcyjnych procentów ani ETA. `PMMOVE` raportuje rzeczywisty procent i MiB/s podczas `MOVE`/`SHIFT` (w tym `RESIZE LEFT` etap 1/2 `MOVE`), `PMFORMAT` raportuje rzeczywisty procent tam, gdzie jest dostępny, a `RESIZE LEFT` etap 2/2 (`GROW`) przechodzi bezpośrednio na raportowanie etapu `PMHEARTBEAT`.
 - **Bezpieczne punkty anulowania:** wyłącznie przed rozpoczęciem zmian destrukcyjnych. GUI nie udostępnia bezwarunkowego `SIGKILL` aktywnego zapisu na dysku.
 
 ## 6. Zakres testów i znane ograniczenia
 
-- **Potwierdzone testami automatycznymi:** `make test`, `make move-test`, `make resize-left-test`, `make bsd-shrink-test` (sektory 512 B i 4096 B, obrazy sparse do 2 TiB), symulowane awarie wszystkich etapów OpenBSD FFS SHRINK (brak miejsca, `dump`, `restore -t`, zapis tablicy, `newfs`, `restore` bez `-y`, ostrzeżenie przy exit 0, `fsck_ffs -fn`, rozmiar, 1-bajtowe uszkodzenie SHA-256, metadane/flagi/linki/mtime, reload) oraz odczyt `sd0`/`sd1` bez zapisu.
+- **Potwierdzone testami automatycznymi:** `make test`, `make move-test`, `make resize-left-test`, `make freebsd-grow-test`, `make bsd-shrink-test` (sektory 512 B i 4096 B, obrazy sparse do 2 TiB), symulowane awarie wszystkich etapów OpenBSD FFS SHRINK (brak miejsca, `dump`, `restore -t`, zapis tablicy, `newfs`, `restore` bez `-y`, ostrzeżenie przy exit 0, `fsck_ffs -fn`, rozmiar, 1-bajtowe uszkodzenie SHA-256, metadane/flagi/linki/mtime, reload) oraz odczyt `sd0`/`sd1` bez zapisu.
+- **Testy sprzętowe operatora na fizycznym ADATA `sd1` (0.6.2, 2027-01-01):** odrzucenie nieprawidłowego `GROW` na `GPT6` przed zapisem GPT; `SHRINK` i `GROW` na `GPT8` (FreeBSD UFS2), `RESIZE LEFT` na `GPT8` (`44,5 → 54,1 GiB`), `SHRINK` na `sd1a` (`24,7 → 10,4 GiB`), `GROW` na `sd1a` (do `15,1 GiB`), `CREATE`, `DELETE` i `FORMAT`, `CREATE`/`FORMAT`/`GROW` NTFS na `GPT8` do `55,5 GiB` (z działającym raportowaniem postępu `ntfsresize`) oraz działające przesuwalne okna dialogowe i czytelne przyciski kierunku Resize / ON-OFF w FreeBSD/FVWM3 przez SSH X11.
 - **Testy sprzętowe zgłoszone przez operatora na `sd1` (0.6.0):** NetBSD FFSv2 SHRINK (`39.3 → 29.8 GiB`), FreeBSD UFS2 SHRINK (`54.1 → 39.8 GiB`) i ponowny GROW (`44.5 GiB`) przeszły weryfikację programu; 2026-12-28 na fizycznym dysku ADATA `sd1` wykonano SHRINK partycji OpenBSD, przesunięcia partycji oraz GROW `GPT 7` (`ffsv2`) do `37 081 841 664 B` z potwierdzeniem zapisu i weryfikacji w GUI (osobnej niezależnej kontroli `fsck` na fizycznym `sd1` nie wykonywano).
 - **Pozostałe ograniczenia:** brak transakcyjności wieloetapowych planów urządzenia przy utracie zasilania (`partial=1`); ścieżka OpenBSD FFS SHRINK jest zweryfikowana testami jednostkowymi i symulowanych awarii oraz testem fizycznym na ADATA `sd1` zgłoszonym przez operatora (potwierdzenie w GUI, bez osobnego zewnętrznego `fsck`).

@@ -1,8 +1,8 @@
-# OPENParted Security Model (0.6.1)
+# OPENParted Security Model (0.6.2)
 
 *Polish version: [SECURITY.pl.md](SECURITY.pl.md)*
 
-This document describes the privilege boundaries, integrity checks, memory-safety fixes, recovery guarantees, and accepted limitations of OPENParted `0.6.1` on OpenBSD 8.0 amd64. It does not replace a formal independent security audit.
+This document describes the privilege boundaries, integrity checks, memory-safety fixes, recovery guarantees, and accepted limitations of OPENParted `0.6.2` on OpenBSD 8.0 amd64. It does not replace a formal independent security audit.
 
 ## 1. Privilege Separation & Sandboxing
 
@@ -47,6 +47,8 @@ Before the first write, `pm-device-backend`:
   - On any failure after dump verification, preserves `backup.dump` and `backup.info`, reports the real stage (`TABLE_WRITING`, `TABLE_WRITTEN`, `NEWFS_STARTED`, `NEWFS_DONE`, `RESTORE_STARTED`, `RESTORED`, `VERIFIED`) and preserved canonical path with `partial=1`, and never declares fake automatic rollback.
 - **Tool timeout policy:** read-only tools have a bounded inactivity timeout (`SIGTERM` grace before `SIGKILL`); modifying/writing/migrating tools are **never automatically killed with `SIGKILL`** on silent stdout/stderr, preventing mid-write filesystem corruption.
 - **Audit checks (`tests/audit_source.sh`):** static source checks strip C comments before matching so comments cannot produce false PASS results, and are complemented by compiled object symbol checks (`nm -u`) verifying absence of `system`, `popen`, `execl*`, `execvp*`, `posix_spawn`, `getpass`, `readpassphrase`, `ioctl` in `device.o`/`priv_helper.o`, `pwrite` in GUI/helper/client/`device_main`, and `open` in `device_main`.
+
+- **Pre-GPT FreeBSD UFS1/UFS2 GROW validation (0.6.2)**: before writing updated GPT boundaries for FreeBSD UFS1/UFS2 growth, `pm-device-backend` runs `growfs_freebsd -N -s <target>` read-only (`pm_external_grow_check()`), and `growfs_freebsd` enforces cylinder-group bounds during `csum` table relocation (`check_csum_bounds()`) without weakening superblock validation.
 
 ## 5. Known Limitations
 

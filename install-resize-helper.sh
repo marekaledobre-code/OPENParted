@@ -3,7 +3,7 @@
 set -eu
 ROOT=$(CDPATH= cd "$(dirname "$0")" && pwd -P)
 TARGET=/usr/local/libexec/openbsd-partition-manager/pm-priv-helper
-EXPECTED=ef1bd72f95ab62eca71cc7f3c36a75ec3b128652dfc37aaae1e413e54007a06f
+EXPECTED=a03f141dfb7cd4124f784f9703e3de995825a654efad8fe574c73e1896bb8bf6
 cd "$ROOT"
 [ "$(sha256 -q bin/pm-priv-helper)" = "$EXPECTED" ] || {
     echo "Helper differs from the tested release; rebuild and retest before installation." >&2

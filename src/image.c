@@ -2644,6 +2644,27 @@ image_tool_is_readonly(char *const argv[])
 	return 0;
 }
 
+static _Thread_local PmToolHeartbeat tool_hb_cb;
+static _Thread_local void *tool_hb_arg;
+
+void
+pm_tool_set_heartbeat(PmToolHeartbeat cb, void *arg)
+{
+	tool_hb_cb = cb;
+	tool_hb_arg = arg;
+}
+
+static uint64_t
+image_monotonic_ms(void)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+		return 0;
+	return (uint64_t)ts.tv_sec * 1000ULL +
+	    (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
 static int
 run_tool_ex(char *const argv[], char *out, size_t outlen, char *err,
     size_t errlen)
@@ -2654,6 +2675,9 @@ run_tool_ex(char *const argv[], char *out, size_t outlen, char *err,
 	pid_t pid;
 	char ring[2048];
 	size_t pos = 0;
+	uint64_t start_ms, last_hb_ms;
+	const char *tbase = (argv != NULL && argv[0] != NULL) ?
+	    (strrchr(argv[0], '/') != NULL ? strrchr(argv[0], '/') + 1 : argv[0]) : "tool";
 
 	if (pipe(pipefd) != 0) {
 		snprintf(err, errlen, "pipe: %s", strerror(errno));
@@ -2685,6 +2709,9 @@ run_tool_ex(char *const argv[], char *out, size_t outlen, char *err,
 		_exit(127);
 	}
 	close(pipefd[1]);
+	start_ms = last_hb_ms = image_monotonic_ms();
+	if (!readonly && tool_hb_cb != NULL)
+		tool_hb_cb(0, tbase, tool_hb_arg);
 	for (;;) {
 		struct pollfd pfd = { pipefd[0], POLLIN, 0 };
 		char chunk[4096];
@@ -2706,6 +2733,13 @@ run_tool_ex(char *const argv[], char *out, size_t outlen, char *err,
 				timed_out = 1;
 				break;
 			}
+			if (!readonly && tool_hb_cb != NULL) {
+				uint64_t now_ms = image_monotonic_ms();
+				last_hb_ms = now_ms;
+				tool_hb_cb(now_ms >= start_ms ?
+				    (now_ms - start_ms) / 1000ULL : 0,
+				    tbase, tool_hb_arg);
+			}
 			continue;
 		}
 		quiet_ticks = 0;
@@ -2714,6 +2748,15 @@ run_tool_ex(char *const argv[], char *out, size_t outlen, char *err,
 			continue;
 		if (n <= 0)
 			break;
+		if (!readonly && tool_hb_cb != NULL) {
+			uint64_t now_ms = image_monotonic_ms();
+			if (now_ms >= last_hb_ms + 5000ULL) {
+				last_hb_ms = now_ms;
+				tool_hb_cb(now_ms >= start_ms ?
+				    (now_ms - start_ms) / 1000ULL : 0,
+				    tbase, tool_hb_arg);
+			}
+		}
 		if ((size_t)n >= sizeof ring) {
 			memcpy(ring, chunk + ((size_t)n - sizeof ring),
 			    sizeof ring);
@@ -5256,6 +5299,33 @@ done:
 	if (fd >= 0)
 		close(fd);
 	return rc;
+}
+
+int
+pm_external_grow_check(const char *path, const char *fs, uint64_t new_bytes,
+    int image_backend, char *err, size_t errlen)
+{
+	const char *tool = pm_grow_tool_path(fs, image_backend);
+	char sizebuf[32];
+	char *argv[8];
+	int n = 0;
+
+	if (fs == NULL ||
+	    (strcasecmp(fs, "ufs1") != 0 && strcasecmp(fs, "ufs2") != 0))
+		return 0;
+	if (tool == NULL || (!image_backend && !resize_tool_trusted(tool))) {
+		snprintf(err, errlen, "GROW %s: brak zaufanego narzędzia", fs);
+		return -1;
+	}
+	snprintf(sizebuf, sizeof sizebuf, "%llu",
+	    (unsigned long long)(new_bytes / 512ULL));
+	argv[n++] = (char *)tool;
+	argv[n++] = "-N";
+	argv[n++] = "-s";
+	argv[n++] = sizebuf;
+	argv[n++] = (char *)path;
+	argv[n] = NULL;
+	return run_tool(argv, err, errlen);
 }
 
 int

@@ -1,4 +1,4 @@
-# OPENParted 0.6.1
+# OPENParted 0.6.2
 
 > [!NOTE]
 > **Latest development work:** The [`optimize-0.6`](https://github.com/marekaledobre-code/OPENParted/tree/optimize-0.6) branch contains the latest development work and fixes, but it is an experimental version intended for testing.
@@ -9,6 +9,13 @@
 OPENParted is an independent open-source project for OpenBSD. It is not an official OpenBSD project.
 
 OPENParted is a native C11 GTK3/Cairo partition manager for OpenBSD. It displays MBR, GPT and OpenBSD disklabel layouts, plans changes in a queue, previews the resulting layout, and applies a validated plan to a disk image or a device through a privileged backend. The GUI runs as a regular user.
+
+## What's new in 0.6.2
+
+- **FreeBSD UFS1/UFS2 GROW hardening & pre-GPT validation**: protected `csum` table relocation in `growfs_freebsd` against crossing cylinder-group boundaries (`check_csum_bounds()`, keeping full superblock validation intact) and added pre-GPT read-only UFS validation (`growfs_freebsd -N` via `pm_external_grow_check()`) so invalid superblocks or CG overflows are rejected before touching GPT. Added `tests/test_freebsd_grow.c` (`freebsd-grow-test` in `make test`).
+- **RESIZE LEFT in Manager mode & clear Resize controls**: fixed `RESIZE LEFT` execution in Manager mode (via existing `MOVE + GROW`), replaced invisible GTK checkboxes with explicit `[ Resize right ]` / `[ Grow left ]` buttons and an `[ON]` / `[OFF]` filesystem-grow toggle, and refreshed size limits and `+` availability immediately on toggle.
+- **Movable dialogs under FVWM3 / SSH X11**: attached a unified draggable titlebar (`⋮⋮` grip) to `doas` auth, progress, Operations queue, confirmation, Resize/Move, Create/Format, and result/error dialogs while keeping modality and write-time close protection.
+- **Accurate MOVE / SHRINK / GROW / RESIZE LEFT progress reporting**: emits `PMHEARTBEAT` at tool start (`0s`) and every 5 seconds (including during active subprocess output) across `device.c` and `image.c`; displays real stage, elapsed time, and real percentage/speed only when measured (`PMMOVE`, `PMFORMAT`, `PMHEARTBEAT`), including `RESIZE LEFT` stage 1/2 (`MOVE`) and stage 2/2 (`GROW`), without fake percentages or ETA.
 
 ## What's new in 0.6.1
 
@@ -66,6 +73,7 @@ The Makefile has no general `install` target. Follow the [OpenBSD installation g
 - **OpenBSD FFS1/FFS2 live `vnd` E2E (`tests/ffs_shrink_vnd_e2e.sh`)**: portable `vnd`-only test script with safety self-test (`--check-only`); user-reported live `doas` run on OpenBSD 8.0 amd64 passed for both FFS1 and FFS2 (`SHRINK` + subsequent `GROW`).
 - **Sanitizer & audit verification**: verified with Clang UBSan (`-fsanitize=undefined -fsanitize-minimal-runtime -fno-sanitize-recover=all`), OpenBSD `MALLOC_OPTIONS=CFJGS`, `-Werror`, and 123 static + binary `nm` checks in `tests/audit_source.sh`.
 - **User-reported hardware tests on physical `sd1`**:
+  - 2027-01-01 (`0.6.2`, physical ADATA `sd1` on OpenBSD 8.0, GUI under FreeBSD/FVWM3 via SSH X11): operator-verified pre-write rejection of invalid `GROW` on `GPT6`, `SHRINK` and `GROW` on `GPT8` (FreeBSD UFS2), `RESIZE LEFT` on `GPT8` (`44.5 → 54.1 GiB`), `SHRINK` on `sd1a` (`24.7 → 10.4 GiB`), `GROW` on `sd1a` (to `15.1 GiB`), `CREATE`, `DELETE`, `FORMAT`, NTFS `CREATE`/`FORMAT`/`GROW` on `GPT8` to `55.5 GiB` (with live `ntfsresize` progress reporting), and movable dialogs under FreeBSD/FVWM3.
   - 2026-12-26 (`develop-0.6`): NetBSD FFSv2 SHRINK `39.3 → 29.8 GiB`, FreeBSD UFS2 SHRINK `54.1 → 39.8 GiB`, and FreeBSD UFS2 follow-up GROW to `44.5 GiB` — all completed positively according to OPENParted's built-in verification. No separate external `fsck` on the physical disk is claimed here.
   - Earlier (0.4 / 0.5.0): physical `sd1` CREATE, DELETE, FORMAT, MOVE (27–29 MB/s), FFS and ext4 SHRINK, ext4 GROW (102 → 150 GiB), second OpenBSD disklabel CREATE/FORMAT, and MOVE/GROW for FreeBSD UFS2 and NetBSD FFSv2 (user-reported application-level completion; no independent `fsck` claimed).
 

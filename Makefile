@@ -252,6 +252,7 @@ clean:
 	rm -rf build bin $(TEST_MODEL) $(TEST_DETECT) $(TEST_IMAGE) \
 	    $(TEST_OPS) $(TEST_DEVICE) $(TEST_DEVICE_NULL) $(TEST_SCENARIOS) $(TEST_AUTH) \
 	    $(TEST_TYPES) $(TEST_I18N) $(TEST_PNG) $(TEST_PQI) tests/linux_ext_plan \
+	    tests/test_freebsd_grow \
 	    tests/out tmp
 
 # Native resize regression; creates only private regular image files.
@@ -387,3 +388,13 @@ bsd-shrink-test: tests/test_bsd_shrink build/seed_bsd_ufs
 test: bsd-shrink-test
 
 .PHONY: bsd-shrink-test
+
+tests/test_freebsd_grow: tests/test_freebsd_grow.c build/model.o build/image.o build/ops.o build/identity.o build/ffs.o build/pm_types.o $(HEADERS)
+	$(CC) $(ALL_CFLAGS) tests/test_freebsd_grow.c build/model.o build/image.o build/ops.o build/identity.o build/ffs.o build/pm_types.o -o tests/test_freebsd_grow -lm
+
+freebsd-grow-test: tests/test_freebsd_grow
+	./tests/test_freebsd_grow
+
+test: freebsd-grow-test
+
+.PHONY: freebsd-grow-test

@@ -145,7 +145,7 @@ static void
 usage(FILE *out)
 {
 	fprintf(out,
-	    "Menedżer partycji OpenBSD 0.6.1\n"
+	    "Menedżer partycji OpenBSD 0.6.2\n"
 	    "Użycie: openbsd-partition-manager [OPCJA]\n"
 	    "\n"
 	    "Bez opcji: pełny menedżer wszystkich wykrytych dysków.\n"
@@ -205,7 +205,7 @@ main(int argc, char **argv)
 			device_name = argv[++i];
 			devicemode = 1;
 		} else if (strcmp(argv[i], "--version") == 0) {
-			printf("%s\n", pm_tr("Menedżer partycji OpenBSD 0.6.1"));
+			printf("%s\n", pm_tr("Menedżer partycji OpenBSD 0.6.2"));
 			return 0;
 		} else if (strcmp(argv[i], "--help") == 0 ||
 		    strcmp(argv[i], "-h") == 0) {

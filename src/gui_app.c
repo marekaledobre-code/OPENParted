@@ -240,6 +240,7 @@ struct PmApp {
 	GtkWidget *progress_dialog;
 	GtkWidget *progress_bar;
 	GtkWidget *progress_label;
+	GtkWidget *progress_title_label;
 	gulong progress_delete_handler;
 	guint pulse_id;
 	GtkWidget *result_dialog;
@@ -256,12 +257,16 @@ struct PmApp {
 	PmAuthOutcome auth_failure;
 	char auth_detail[256];
 	char auth_tail[64];
-	char move_line[128];
+	char move_line[512];
 	size_t move_line_len;
 	guint64 move_last_bytes;
 	gint64 move_last_usec;
 	gboolean move_progress_active;
+	gboolean format_progress_active;
 	gint format_progress;
+	gint64 progress_start_usec;
+	gint64 progress_last_sec;
+	char progress_base[384];
 	int auth_test_mode;
 	int auth_test_result;
 	int auth_test_started;
@@ -370,6 +375,7 @@ static void app_cleanup_pty(PmApp *app);
 static void on_auth_child_exit(GPid pid, gint status, gpointer data);
 static void app_finish_apply(PmApp *app, gint status);
 static void app_destroy_modal(PmApp *app, GtkWidget *dialog);
+static GtkWidget *attach_movable_titlebar(GtkWidget *dialog, const char *title);
 static void app_close_queue_window(PmApp *app);
 static void app_cancel_result_dialog(PmApp *app);
 static void app_show_result_async(PmApp *app, GtkMessageType type,
@@ -938,11 +944,11 @@ build_window(PmApp *app)
 	gtk_header_bar_set_title(GTK_HEADER_BAR(app->header),
 	    "Menedżer partycji OpenBSD");
 	gtk_header_bar_set_subtitle(GTK_HEADER_BAR(app->header),
-	    app->mode == PM_MODE_DEMO ? "Wersja 0.6.1 · tryb demonstracyjny" :
-	    app->mode == PM_MODE_IMAGE ? "Wersja 0.6.1 · obraz pliku · operacje" :
-	    app->mode == PM_MODE_DEVICE ? "Wersja 0.6.1 · urządzenie · doas" :
-	    app->mode == PM_MODE_READONLY ? "Wersja 0.6.1 · podgląd diagnostyczny" :
-	    "Wersja 0.6.1 · menedżer partycji · zapis przez doas");
+	    app->mode == PM_MODE_DEMO ? "Wersja 0.6.2 · tryb demonstracyjny" :
+	    app->mode == PM_MODE_IMAGE ? "Wersja 0.6.2 · obraz pliku · operacje" :
+	    app->mode == PM_MODE_DEVICE ? "Wersja 0.6.2 · urządzenie · doas" :
+	    app->mode == PM_MODE_READONLY ? "Wersja 0.6.2 · podgląd diagnostyczny" :
+	    "Wersja 0.6.2 · menedżer partycji · zapis przez doas");
 	gtk_header_bar_set_show_close_button(GTK_HEADER_BAR(app->header), TRUE);
 	gtk_window_set_titlebar(GTK_WINDOW(app->window), app->header);
 
@@ -3537,6 +3543,7 @@ show_result_dialog_idle(gpointer data)
 	    GTK_WINDOW(app->window), GTK_DIALOG_MODAL |
 	    GTK_DIALOG_DESTROY_WITH_PARENT, job->type,
 	    GTK_BUTTONS_OK, "%s", pm_tr(job->title));
+	(void)attach_movable_titlebar(dialog, job->title);
 	display = pm_tr_message(job->msg);
 	gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dialog),
 	    "%s", display);
@@ -3591,6 +3598,7 @@ app_error(PmApp *app, const char *title, const char *msg)
 	    GTK_WINDOW(app->window), GTK_DIALOG_MODAL |
 	    GTK_DIALOG_DESTROY_WITH_PARENT, GTK_MESSAGE_ERROR,
 	    GTK_BUTTONS_OK, "%s", pm_tr(title));
+	(void)attach_movable_titlebar(dialog, title);
 
 	char *display = pm_tr_message(msg);
 	gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dialog),
@@ -3614,6 +3622,7 @@ app_info(PmApp *app, const char *title, const char *msg)
 	    GTK_WINDOW(app->window), GTK_DIALOG_MODAL |
 	    GTK_DIALOG_DESTROY_WITH_PARENT, GTK_MESSAGE_INFO,
 	    GTK_BUTTONS_OK, "%s", pm_tr(title));
+	(void)attach_movable_titlebar(dialog, title);
 	char *display = pm_tr_message(msg);
 	gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dialog),
 	    "%s", display);
@@ -3757,6 +3766,7 @@ app_confirm(PmApp *app, gboolean preview, const char *title, const char *msg)
 	    GTK_WINDOW(app->window), GTK_DIALOG_MODAL |
 	    GTK_DIALOG_DESTROY_WITH_PARENT, GTK_MESSAGE_QUESTION,
 	    GTK_BUTTONS_YES_NO, "%s", pm_tr(title));
+	(void)attach_movable_titlebar(dialog, title);
 	gint response;
 
 	{
@@ -4564,6 +4574,8 @@ on_create_clicked(GtkWidget *w, gpointer data)
 			    GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
 			    GTK_MESSAGE_INFO, GTK_BUTTONS_NONE,
 			    "%s", pm_tr("Wszystkie 4 sloty podstawowe MBR są zajęte"));
+			(void)attach_movable_titlebar(md,
+			    "Wszystkie 4 sloty podstawowe MBR są zajęte");
 			gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(md),
 			    "%s", pm_tr("Na tym dysku nie ma jeszcze partycji rozszerzonej (Extended), "
 			    "więc nie można bezpośrednio utworzyć piątej partycji MBR.\n\n"
@@ -4611,6 +4623,7 @@ on_create_clicked(GtkWidget *w, gpointer data)
 	    GTK_DIALOG_DESTROY_WITH_PARENT,
 	    pm_tr("Anuluj"), GTK_RESPONSE_CANCEL, pm_tr("Dodaj do kolejki"),
 	    GTK_RESPONSE_OK, NULL);
+	(void)attach_movable_titlebar(dialog, "Nowa partycja");
 	grid = gtk_grid_new();
 	gtk_grid_set_row_spacing(GTK_GRID(grid), 8);
 	gtk_grid_set_column_spacing(GTK_GRID(grid), 10);
@@ -5015,7 +5028,7 @@ on_delete_clicked(GtkWidget *w, gpointer data)
 
 struct ResizeCtx {
 	GtkWidget *grow, *after, *after_label, *warning, *dialog, *spin, *summary;
-	GtkWidget *newsizelabel, *direction, *left_check, *minlabel, *maxlabel;
+	GtkWidget *newsizelabel, *direction, *left_check, *right_btn, *minlabel, *maxlabel;
 	GtkWidget *bdir_label, *bdir_box, *bdir_entry, *bdir_info;
 	PmApp *app;
 	PmDisk *disk;
@@ -5027,6 +5040,8 @@ struct ResizeCtx {
 	int ext, ffs, offline_bsd, fat, ntfs, mounted;
 	int updating, last_growing;
 };
+
+static void resize_sync_buttons(struct ResizeCtx *ctx);
 
 static void
 pick_default_ffs_backup_dir(const PmDisk *disk, const PmPartition *part,
@@ -5176,6 +5191,7 @@ resize_spin_changed(GtkSpinButton *spin, gpointer data)
 		gtk_label_set_text(GTK_LABEL(ctx->after), space);
 		gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ctx->grow), TRUE);
 		gtk_widget_set_sensitive(ctx->grow, FALSE);
+		resize_sync_buttons(ctx);
 		ctx->last_growing = growing;
 		if (ctx->bdir_label != NULL && ctx->bdir_box != NULL &&
 		    ctx->bdir_info != NULL) {
@@ -5229,6 +5245,7 @@ resize_spin_changed(GtkSpinButton *spin, gpointer data)
 	gtk_widget_set_sensitive(ctx->grow, ctx->fs_resize && growing);
 	if (!growing || !ctx->fs_resize)
 		gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ctx->grow), FALSE);
+	resize_sync_buttons(ctx);
 	ctx->last_growing = growing;
 	if (ctx->bdir_label != NULL && ctx->bdir_box != NULL && ctx->bdir_info != NULL) {
 		gboolean show_bdir = (ctx->ffs || ctx->offline_bsd) && n < ctx->current_lba;
@@ -5356,13 +5373,97 @@ resize_update_summary(const struct ResizeCtx *ctx)
 }
 
 static void
+resize_sync_buttons(struct ResizeCtx *ctx)
+{
+	char lbl[128];
+
+	if (ctx->right_btn != NULL && ctx->left_check != NULL) {
+		GtkStyleContext *rctx = gtk_widget_get_style_context(ctx->right_btn);
+		GtkStyleContext *lctx = gtk_widget_get_style_context(ctx->left_check);
+
+		if (ctx->left_mode) {
+			gtk_style_context_remove_class(rctx, "primary");
+			gtk_style_context_add_class(lctx, "primary");
+			snprintf(lbl, sizeof lbl, "%s", pm_tr("Zmień rozmiar w prawo"));
+			gtk_button_set_label(GTK_BUTTON(ctx->right_btn), lbl);
+			snprintf(lbl, sizeof lbl, "● %s", pm_tr("Powiększ w lewo"));
+			gtk_button_set_label(GTK_BUTTON(ctx->left_check), lbl);
+		} else {
+			gtk_style_context_add_class(rctx, "primary");
+			gtk_style_context_remove_class(lctx, "primary");
+			snprintf(lbl, sizeof lbl, "● %s", pm_tr("Zmień rozmiar w prawo"));
+			gtk_button_set_label(GTK_BUTTON(ctx->right_btn), lbl);
+			snprintf(lbl, sizeof lbl, "%s", pm_tr("Powiększ w lewo"));
+			gtk_button_set_label(GTK_BUTTON(ctx->left_check), lbl);
+		}
+	}
+	if (ctx->grow != NULL) {
+		gboolean on = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(ctx->grow));
+		GtkStyleContext *gctx = gtk_widget_get_style_context(ctx->grow);
+
+		if (on)
+			gtk_style_context_add_class(gctx, "primary");
+		else
+			gtk_style_context_remove_class(gctx, "primary");
+		snprintf(lbl, sizeof lbl, "[%s] %s", on ? "ON" : "OFF",
+		    pm_tr("Powiększ także system plików"));
+		gtk_button_set_label(GTK_BUTTON(ctx->grow), lbl);
+	}
+}
+
+static void
+resize_grow_toggled(GtkToggleButton *btn, gpointer data)
+{
+	struct ResizeCtx *ctx = data;
+
+	(void)btn;
+	resize_sync_buttons(ctx);
+}
+
+static void resize_left_toggled(GtkToggleButton *btn, gpointer data);
+
+static void
+resize_right_toggled(GtkToggleButton *btn, gpointer data)
+{
+	struct ResizeCtx *ctx = data;
+
+	if (ctx->updating)
+		return;
+	if (!gtk_toggle_button_get_active(btn)) {
+		if (!ctx->left_mode) {
+			ctx->updating = 1;
+			gtk_toggle_button_set_active(btn, TRUE);
+			ctx->updating = 0;
+		}
+		return;
+	}
+	if (ctx->left_mode && ctx->left_check != NULL)
+		gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ctx->left_check), FALSE);
+}
+
+static void
 resize_left_toggled(GtkToggleButton *btn, gpointer data)
 {
 	struct ResizeCtx *ctx = data;
 	char minb[192], maxb[192];
 	uint64_t lo, hi;
 
+	if (ctx->updating)
+		return;
+	if (!gtk_toggle_button_get_active(btn) && ctx->right_btn != NULL &&
+	    !gtk_widget_get_sensitive(ctx->right_btn)) {
+		ctx->updating = 1;
+		gtk_toggle_button_set_active(btn, TRUE);
+		ctx->updating = 0;
+		return;
+	}
 	ctx->left_mode = gtk_toggle_button_get_active(btn) ? 1 : 0;
+	if (ctx->right_btn != NULL) {
+		ctx->updating = 1;
+		gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ctx->right_btn),
+		    !ctx->left_mode);
+		ctx->updating = 0;
+	}
 	lo = ctx->left_mode ? ctx->current_lba : ctx->min_lba;
 	hi = ctx->left_mode ? ctx->left_max_lba : ctx->max_lba;
 	ctx->updating = 1;
@@ -5371,6 +5472,8 @@ resize_left_toggled(GtkToggleButton *btn, gpointer data)
 	gtk_spin_button_set_value(GTK_SPIN_BUTTON(ctx->spin),
 	    (double)ctx->current_lba);
 	ctx->updating = 0;
+	gtk_spin_button_update(GTK_SPIN_BUTTON(ctx->spin));
+	gtk_widget_queue_draw(ctx->spin);
 	if (ctx->after_label != NULL)
 		gtk_label_set_text(GTK_LABEL(ctx->after_label),
 		    ctx->left_mode ?
@@ -5388,6 +5491,7 @@ resize_left_toggled(GtkToggleButton *btn, gpointer data)
 	}
 	resize_update_summary(ctx);
 	resize_spin_changed(GTK_SPIN_BUTTON(ctx->spin), ctx);
+	resize_sync_buttons(ctx);
 }
 
 static gboolean
@@ -5409,7 +5513,7 @@ resize_selftest_probe(gpointer data)
 	}
 	gtk_spin_button_set_value(GTK_SPIN_BUTTON(ctx->spin), (double)ctx->current_lba);
 	good = good && !gtk_widget_get_sensitive(ctx->grow) &&
-	    !gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(ctx->grow));
+	    (ctx->left_mode || !gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(ctx->grow)));
 	if (shot != NULL && shot[0] == '/') {
 		GdkWindow *win = gtk_widget_get_window(ctx->dialog);
 		GdkPixbuf *pix = win ? gdk_pixbuf_get_from_window(win, 0, 0,
@@ -5419,6 +5523,33 @@ resize_selftest_probe(gpointer data)
 			good = good && gdk_pixbuf_save(pix, shot, "png", NULL, NULL);
 			g_object_unref(pix);
 		}
+	}
+	if (good && ctx->can_left && ctx->left_check != NULL &&
+	    getenv("PM_SELFTEST_RESIZE_LEFT") != NULL) {
+		gdouble rlo = 0, rhi = 0;
+		uint64_t before_val, after_val;
+		const char *sum_txt, *dir_txt;
+
+		good = good && gtk_widget_get_visible(ctx->left_check);
+		if (gtk_widget_get_sensitive(ctx->left_check)) {
+			gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ctx->left_check), FALSE);
+			gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ctx->left_check), TRUE);
+		}
+		gtk_spin_button_get_range(GTK_SPIN_BUTTON(ctx->spin), &rlo, &rhi);
+		before_val = (uint64_t)gtk_spin_button_get_value(GTK_SPIN_BUTTON(ctx->spin));
+		gtk_spin_button_spin(GTK_SPIN_BUTTON(ctx->spin), GTK_SPIN_STEP_FORWARD, 1);
+		after_val = (uint64_t)gtk_spin_button_get_value(GTK_SPIN_BUTTON(ctx->spin));
+		sum_txt = gtk_label_get_text(GTK_LABEL(ctx->summary));
+		dir_txt = gtk_label_get_text(GTK_LABEL(ctx->direction));
+		printf("RESIZE_LEFT_UI mode=%d lo=%llu hi=%llu before=%llu after=%llu\n",
+		    ctx->left_mode, (unsigned long long)rlo, (unsigned long long)rhi,
+		    (unsigned long long)before_val, (unsigned long long)after_val);
+		printf("RESIZE_LEFT_DIR %s\n", dir_txt ? dir_txt : "");
+		good = good && ctx->left_mode == 1 &&
+		    (uint64_t)rlo == ctx->current_lba &&
+		    (uint64_t)rhi == ctx->left_max_lba &&
+		    after_val > before_val &&
+		    sum_txt != NULL && dir_txt != NULL && dir_txt[0] != '\0';
 	}
 	if (!good) snprintf(ctx->app->last_error, sizeof ctx->app->last_error, "RESIZE UI validation failed");
 	printf("RESIZE_UI %s\n", good ? "PASS" : "FAIL");
@@ -5494,7 +5625,7 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 	}
 	pm_backend_caps_probe(&caps);
 	caps.image_backend = app->mode == PM_MODE_IMAGE;
-	caps.device_backend = app->mode == PM_MODE_DEVICE;
+	caps.device_backend = app->mode == PM_MODE_DEVICE || app->mode == PM_MODE_MANAGER;
 	can_left = pm_partition_can_resize_left(disk, part, &caps,
 	    &left_min_start, &left_max_lba, left_reason, sizeof left_reason) == 0;
 	if (!shrink && !growth && !can_left) {
@@ -5545,6 +5676,7 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 	dialog = gtk_dialog_new_with_buttons(pm_tr("Zmień rozmiar partycji"), GTK_WINDOW(app->window),
 	    GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
 	    pm_tr("Anuluj"), GTK_RESPONSE_CANCEL, pm_tr("Dodaj do kolejki"), GTK_RESPONSE_OK, NULL);
+	(void)attach_movable_titlebar(dialog, "Zmień rozmiar partycji");
 	grid = gtk_grid_new();
 	gtk_grid_set_row_spacing(GTK_GRID(grid), 8);
 	gtk_grid_set_column_spacing(GTK_GRID(grid), 10);
@@ -5584,7 +5716,8 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 	gtk_grid_attach(GTK_GRID(grid), ctx.after_label, 0, 4, 1, 1);
 	ctx.after = gtk_label_new("");
 	gtk_grid_attach(GTK_GRID(grid), ctx.after, 1, 4, 1, 1);
-	grow = gtk_check_button_new_with_label("Powiększ także system plików");
+	grow = gtk_toggle_button_new_with_label(pm_tr("Powiększ także system plików"));
+	add_class(grow, "theme-toggle");
 	ctx.ntfs = strcasecmp(part->fs, "NTFS") == 0 && part->fs_confirmed;
 	ctx.fs_resize = (ext && part->ext_resize_ready && pm_ext_resize_available()) ||
 	    (ctx.ntfs && pm_ntfs_resize_available()) ||
@@ -5612,18 +5745,33 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 	ctx.bdir_box = NULL;
 	ctx.bdir_entry = NULL;
 	ctx.bdir_info = NULL;
-	if (ctx.fs_resize)
-		gtk_grid_attach(GTK_GRID(grid), grow, 0, 5, 2, 1);
 	if (can_left) {
-		ctx.left_check = gtk_check_button_new_with_label(
-		    "Powiększ w lewo (przesuń początek i powiększ system plików)");
+		GtkWidget *dir_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+
+		ctx.right_btn = gtk_toggle_button_new_with_label(
+		    pm_tr("Zmień rozmiar w prawo"));
+		ctx.left_check = gtk_toggle_button_new_with_label(
+		    pm_tr("Powiększ w lewo"));
+		add_class(ctx.right_btn, "theme-toggle");
+		add_class(ctx.left_check, "theme-toggle");
+		gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ctx.right_btn),
+		    !ctx.left_mode);
 		gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ctx.left_check),
 		    ctx.left_mode);
 		if (!shrink && !growth)
-			gtk_widget_set_sensitive(ctx.left_check, FALSE);
-		gtk_grid_attach(GTK_GRID(grid), ctx.left_check, 0, 11, 2, 1);
+			gtk_widget_set_sensitive(ctx.right_btn, FALSE);
+		gtk_box_pack_start(GTK_BOX(dir_box), ctx.right_btn, TRUE, TRUE, 0);
+		gtk_box_pack_start(GTK_BOX(dir_box), ctx.left_check, TRUE, TRUE, 0);
+		gtk_grid_attach(GTK_GRID(grid), dir_box, 0, 5, 2, 1);
 		g_signal_connect(ctx.left_check, "toggled",
 		    G_CALLBACK(resize_left_toggled), &ctx);
+		g_signal_connect(ctx.right_btn, "toggled",
+		    G_CALLBACK(resize_right_toggled), &ctx);
+	}
+	if (ctx.fs_resize) {
+		g_signal_connect(grow, "toggled",
+		    G_CALLBACK(resize_grow_toggled), &ctx);
+		gtk_grid_attach(GTK_GRID(grid), grow, 0, 6, 2, 1);
 	}
 	if (((ffs && part->kind == PM_KIND_LABEL) || ctx.offline_bsd) &&
 	    app->mode != PM_MODE_IMAGE && shrink) {
@@ -5647,9 +5795,9 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 		ctx.bdir_info = gtk_label_new("");
 		gtk_label_set_xalign(GTK_LABEL(ctx.bdir_info), 0.0f);
 		gtk_label_set_line_wrap(GTK_LABEL(ctx.bdir_info), TRUE);
-		gtk_grid_attach(GTK_GRID(grid), ctx.bdir_label, 0, 9, 1, 1);
-		gtk_grid_attach(GTK_GRID(grid), ctx.bdir_box, 1, 9, 1, 1);
-		gtk_grid_attach(GTK_GRID(grid), ctx.bdir_info, 0, 10, 2, 1);
+		gtk_grid_attach(GTK_GRID(grid), ctx.bdir_label, 0, 10, 1, 1);
+		gtk_grid_attach(GTK_GRID(grid), ctx.bdir_box, 1, 10, 1, 1);
+		gtk_grid_attach(GTK_GRID(grid), ctx.bdir_info, 0, 11, 2, 1);
 		g_signal_connect(ctx.bdir_entry, "changed",
 		    G_CALLBACK(resize_bdir_changed), &ctx);
 		g_signal_connect(browse_btn, "clicked",
@@ -5659,7 +5807,7 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 	ctx.warning = gtk_label_new("");
 	gtk_label_set_line_wrap(GTK_LABEL(ctx.warning), TRUE);
 	gtk_label_set_xalign(GTK_LABEL(ctx.warning), 0.0f);
-	gtk_grid_attach(GTK_GRID(grid), ctx.warning, 0, 6, 2, 1);
+	gtk_grid_attach(GTK_GRID(grid), ctx.warning, 0, 7, 2, 1);
 	if (!can_left && before > 0 && left_reason[0] != '\0') {
 		char info[1400];
 
@@ -5673,7 +5821,7 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 	}
 	gtk_label_set_line_wrap(GTK_LABEL(label), TRUE);
 	gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
-	gtk_grid_attach(GTK_GRID(grid), label, 0, 7, 2, 1);
+	gtk_grid_attach(GTK_GRID(grid), label, 0, 8, 2, 1);
 	/* Dodatkowe, czytelne etykiety zakresu obok pól liczbowych. */
 	if (ctx.left_mode) {
 		pm_size_details(current * ss, ss, min, sizeof min);
@@ -5687,11 +5835,12 @@ on_resize_clicked(GtkWidget *w, gpointer data)
 	ctx.maxlabel = maxlabel;
 	gtk_widget_set_tooltip_text(minlabel, "Minimum geometryczne; dla ext nie jest to minimum zawartości FS.");
 	gtk_widget_set_tooltip_text(maxlabel, "Najbliższa przeszkoda lub koniec kontenera.");
-	gtk_grid_attach(GTK_GRID(grid), minlabel, 0, 8, 1, 1);
-	gtk_grid_attach(GTK_GRID(grid), maxlabel, 1, 8, 1, 1);
+	gtk_grid_attach(GTK_GRID(grid), minlabel, 0, 9, 1, 1);
+	gtk_grid_attach(GTK_GRID(grid), maxlabel, 1, 9, 1, 1);
 	resize_update_summary(&ctx);
 	g_signal_connect(spin, "value-changed", G_CALLBACK(resize_spin_changed), &ctx);
 	resize_spin_changed(GTK_SPIN_BUTTON(spin), &ctx);
+	resize_sync_buttons(&ctx);
 	gtk_container_add(GTK_CONTAINER(gtk_dialog_get_content_area(GTK_DIALOG(dialog))), grid);
 	gtk_widget_show_all(dialog);
 	if (ctx.bdir_label != NULL) {
@@ -5819,6 +5968,7 @@ on_move_clicked(GtkWidget *w, gpointer data)
 	    GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
 	    pm_tr("Anuluj"), GTK_RESPONSE_CANCEL,
 	    pm_tr("Dodaj do kolejki"), GTK_RESPONSE_OK, NULL);
+	(void)attach_movable_titlebar(dialog, "Przenieś partycję wraz z danymi");
 	box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
 	gtk_container_set_border_width(GTK_CONTAINER(box), 12);
 	hdr = gtk_label_new(NULL);
@@ -5926,6 +6076,7 @@ on_reorg_clicked(GtkWidget *w, gpointer data)
 	    GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
 	    pm_tr("Anuluj"), GTK_RESPONSE_CANCEL,
 	    pm_tr("Dodaj plan do kolejki"), GTK_RESPONSE_OK, NULL);
+	(void)attach_movable_titlebar(dialog, "Reorganizacja pełnej tablicy MBR");
 	ctx.ok_btn = gtk_dialog_get_widget_for_response(GTK_DIALOG(dialog),
 	    GTK_RESPONSE_OK);
 	box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
@@ -6030,6 +6181,7 @@ on_format_clicked(GtkWidget *w, gpointer data)
 	    GTK_DIALOG_DESTROY_WITH_PARENT,
 	    pm_tr("Anuluj"), GTK_RESPONSE_CANCEL, pm_tr("Dodaj do kolejki"),
 	    GTK_RESPONSE_OK, NULL);
+	(void)attach_movable_titlebar(dialog, "Formatowanie partycji");
 	grid = gtk_grid_new();
 	gtk_grid_set_row_spacing(GTK_GRID(grid), 8);
 	gtk_grid_set_column_spacing(GTK_GRID(grid), 10);
@@ -6215,6 +6367,7 @@ on_growfs_clicked(GtkWidget *w, gpointer data)
 			    GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
 			    GTK_MESSAGE_QUESTION, GTK_BUTTONS_NONE,
 			    pm_tr("Powiększ partycję i system plików FFS (%s)"), part->id);
+			(void)attach_movable_titlebar(md, "Powiększ FFS");
 			gtk_message_dialog_format_secondary_text(
 			    GTK_MESSAGE_DIALOG(md),
 			    pm_tr("Za partycją %s dostępne jest %s wolnego miejsca.\n\n"
@@ -6459,6 +6612,7 @@ on_queue_clicked(GtkWidget *w, gpointer data)
 	app->queue_window = gtk_dialog_new_with_buttons(pm_tr("Kolejka operacji"),
 	    GTK_WINDOW(app->window), GTK_DIALOG_DESTROY_WITH_PARENT,
 	    pm_tr("Zamknij"), GTK_RESPONSE_CLOSE, NULL);
+	(void)attach_movable_titlebar(app->queue_window, "Kolejka operacji");
 	gtk_window_set_default_size(GTK_WINDOW(app->queue_window), 760, 480);
 	{
 		GtkWidget *content = gtk_dialog_get_content_area(
@@ -6615,6 +6769,128 @@ pty_write_all(int fd, const char *buf, size_t len)
  * argumentów, środowiska, plików ani logów. Po skopiowaniu czyścimy
  * bufor GtkEntry i niszczymy okno.
  */
+typedef struct {
+	GtkWidget *window;
+	gboolean active;
+	gdouble start_x;
+	gdouble start_y;
+	gint win_x;
+	gint win_y;
+} DialogDragState;
+
+static gboolean
+on_titlebar_button_press(GtkWidget *widget, GdkEventButton *event,
+    gpointer data)
+{
+	DialogDragState *st = data;
+
+	(void)widget;
+	if (event->type == GDK_BUTTON_PRESS && event->button == 1 &&
+	    st->window != NULL) {
+		st->active = TRUE;
+		st->start_x = event->x_root;
+		st->start_y = event->y_root;
+		gtk_window_get_position(GTK_WINDOW(st->window),
+		    &st->win_x, &st->win_y);
+		return TRUE;
+	}
+	return FALSE;
+}
+
+static gboolean
+on_titlebar_motion(GtkWidget *widget, GdkEventMotion *event, gpointer data)
+{
+	DialogDragState *st = data;
+
+	(void)widget;
+	if (st->active && (event->state & GDK_BUTTON1_MASK) &&
+	    st->window != NULL) {
+		gint nx = st->win_x + (gint)(event->x_root - st->start_x);
+		gint ny = st->win_y + (gint)(event->y_root - st->start_y);
+
+		gtk_window_move(GTK_WINDOW(st->window), nx, ny);
+		return TRUE;
+	}
+	return FALSE;
+}
+
+static gboolean
+on_titlebar_button_release(GtkWidget *widget, GdkEventButton *event,
+    gpointer data)
+{
+	DialogDragState *st = data;
+
+	(void)widget;
+	if (event->button == 1)
+		st->active = FALSE;
+	return FALSE;
+}
+
+static void
+on_titlebar_realize(GtkWidget *widget, gpointer data)
+{
+	GdkWindow *gw = gtk_widget_get_window(widget);
+	GdkCursor *cur;
+
+	(void)data;
+	if (gw != NULL) {
+		cur = gdk_cursor_new_from_name(gdk_window_get_display(gw),
+		    "move");
+		if (cur != NULL) {
+			gdk_window_set_cursor(gw, cur);
+			g_object_unref(cur);
+		}
+	}
+}
+
+static GtkWidget *
+attach_movable_titlebar(GtkWidget *dialog, const char *title)
+{
+	GtkWidget *content, *evbox, *hbox, *grip, *lbl, *sep;
+	DialogDragState *st;
+
+	content = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
+	evbox = gtk_event_box_new();
+	gtk_event_box_set_visible_window(GTK_EVENT_BOX(evbox), TRUE);
+	gtk_widget_add_events(evbox,
+	    GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK |
+	    GDK_POINTER_MOTION_MASK);
+	gtk_style_context_add_class(gtk_widget_get_style_context(evbox),
+	    "header-bar");
+
+	hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+	gtk_container_set_border_width(GTK_CONTAINER(hbox), 8);
+	grip = gtk_label_new("⋮⋮");
+	lbl = gtk_label_new(title != NULL ? title : "");
+	gtk_style_context_add_class(gtk_widget_get_style_context(lbl),
+	    "title");
+	gtk_label_set_xalign(GTK_LABEL(lbl), 0.0f);
+	gtk_box_pack_start(GTK_BOX(hbox), grip, FALSE, FALSE, 0);
+	gtk_box_pack_start(GTK_BOX(hbox), lbl, TRUE, TRUE, 0);
+	gtk_container_add(GTK_CONTAINER(evbox), hbox);
+
+	st = g_new0(DialogDragState, 1);
+	st->window = dialog;
+	g_object_set_data_full(G_OBJECT(evbox), "pm-drag-state", st, g_free);
+	g_signal_connect(evbox, "realize",
+	    G_CALLBACK(on_titlebar_realize), NULL);
+	g_signal_connect(evbox, "button-press-event",
+	    G_CALLBACK(on_titlebar_button_press), st);
+	g_signal_connect(evbox, "motion-notify-event",
+	    G_CALLBACK(on_titlebar_motion), st);
+	g_signal_connect(evbox, "button-release-event",
+	    G_CALLBACK(on_titlebar_button_release), st);
+
+	sep = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
+	gtk_box_pack_start(GTK_BOX(content), evbox, FALSE, FALSE, 0);
+	gtk_box_pack_start(GTK_BOX(content), sep, FALSE, FALSE, 0);
+	gtk_box_reorder_child(GTK_BOX(content), evbox, 0);
+	gtk_box_reorder_child(GTK_BOX(content), sep, 1);
+	gtk_widget_show_all(evbox);
+	gtk_widget_show(sep);
+	return lbl;
+}
+
 static int
 app_prompt_password(PmApp *app, const char *reason, char *out,
     size_t outlen)
@@ -6632,6 +6908,7 @@ app_prompt_password(PmApp *app, const char *reason, char *out,
 	    pm_tr("_Autoryzuj"), GTK_RESPONSE_OK, NULL);
 	gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_OK);
 	content = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
+	(void)attach_movable_titlebar(dialog, "Autoryzacja administratora");
 	grid = gtk_grid_new();
 	gtk_grid_set_row_spacing(GTK_GRID(grid), 8);
 	gtk_grid_set_column_spacing(GTK_GRID(grid), 8);
@@ -6772,6 +7049,7 @@ on_progress_destroyed(GtkWidget *widget, gpointer data)
 		app->progress_dialog = NULL;
 		app->progress_bar = NULL;
 		app->progress_label = NULL;
+		app->progress_title_label = NULL;
 		app->progress_delete_handler = 0;
 	}
 }
@@ -6791,13 +7069,14 @@ app_progress_show(PmApp *app, const char *text)
 	gtk_window_set_modal(GTK_WINDOW(app->progress_dialog), TRUE);
 	gtk_window_set_destroy_with_parent(GTK_WINDOW(app->progress_dialog),
 	    TRUE);
-	gtk_window_set_deletable(GTK_WINDOW(app->progress_dialog), FALSE);
 	app->progress_delete_handler = g_signal_connect(app->progress_dialog,
 	    "delete-event", G_CALLBACK(on_progress_delete), app);
 	g_signal_connect(app->progress_dialog, "destroy",
 	    G_CALLBACK(on_progress_destroyed), app);
 	content = gtk_dialog_get_content_area(
 	    GTK_DIALOG(app->progress_dialog));
+	app->progress_title_label = attach_movable_titlebar(
+	    app->progress_dialog, "Autoryzacja administratora");
 	label = gtk_label_new(text);
 	bar = gtk_progress_bar_new();
 	gtk_label_set_line_wrap(GTK_LABEL(label), TRUE);
@@ -6812,6 +7091,11 @@ app_progress_show(PmApp *app, const char *text)
 	app->move_last_bytes = 0;
 	app->move_last_usec = 0;
 	app->move_progress_active = FALSE;
+	app->format_progress_active = FALSE;
+	app->progress_start_usec = g_get_monotonic_time();
+	app->progress_last_sec = 0;
+	snprintf(app->progress_base, sizeof app->progress_base, "%s",
+	    text != NULL ? pm_tr(text) : "");
 	g_atomic_int_set(&app->format_progress, 0);
 	gtk_widget_show_all(app->progress_dialog);
 	if (app->pulse_id != 0)
@@ -6835,6 +7119,7 @@ app_progress_hide(PmApp *app)
 		app->progress_dialog = NULL;
 		app->progress_bar = NULL;
 		app->progress_label = NULL;
+		app->progress_title_label = NULL;
 		app->progress_delete_handler = 0;
 		if (del_id != 0 && g_signal_handler_is_connected(dlg, del_id))
 			g_signal_handler_disconnect(dlg, del_id);
@@ -6854,6 +7139,67 @@ plan_has_format(const PmPlan *plan)
 }
 
 static void
+format_elapsed(guint64 sec, char *buf, size_t len)
+{
+	guint64 h = sec / 3600, m = (sec % 3600) / 60, s = sec % 60;
+
+	if (h > 0)
+		snprintf(buf, len, "%llu:%02llu:%02llu",
+		    (unsigned long long)h, (unsigned long long)m,
+		    (unsigned long long)s);
+	else
+		snprintf(buf, len, "%02llu:%02llu",
+		    (unsigned long long)m, (unsigned long long)s);
+}
+
+static void
+app_progress_refresh_label(PmApp *app)
+{
+	char elapsed[32], full[460];
+	gint64 now;
+	guint64 sec = 0;
+
+	if (app->progress_label == NULL || app->move_progress_active)
+		return;
+	now = g_get_monotonic_time();
+	if (app->progress_start_usec > 0 && now > app->progress_start_usec)
+		sec = (guint64)((now - app->progress_start_usec) / 1000000);
+	format_elapsed(sec, elapsed, sizeof elapsed);
+	snprintf(full, sizeof full, "%s\n%s: %s",
+	    app->progress_base, pm_tr("Czas pracy"), elapsed);
+	gtk_label_set_text(GTK_LABEL(app->progress_label), full);
+}
+
+static void
+show_heartbeat_progress(PmApp *app, const char *line)
+{
+	unsigned long long tool_sec = 0;
+	char tool[64] = "", telapsed[32];
+	const char *stage;
+	int n = 0;
+
+	if (app->progress_bar == NULL ||
+	    sscanf(line, "PMHEARTBEAT %llu %63s %n", &tool_sec, tool, &n) < 2 ||
+	    n <= 0)
+		return;
+	stage = line + n;
+	while (*stage == ' ')
+		stage++;
+	app->move_progress_active = FALSE;
+	app->format_progress_active = FALSE;
+	format_elapsed((guint64)tool_sec, telapsed, sizeof telapsed);
+	if (stage[0] != '\0')
+		snprintf(app->progress_base, sizeof app->progress_base,
+		    "%s: %s (%s, %s)", pm_tr("Etap"), pm_tr(stage),
+		    tool, telapsed);
+	else
+		snprintf(app->progress_base, sizeof app->progress_base,
+		    "%s: %s (%s)", pm_tr("Etap"), tool, telapsed);
+	app->progress_last_sec = -1;
+	app_progress_refresh_label(app);
+}
+
+static void
 show_format_progress(PmApp *app, unsigned stage, unsigned percent)
 {
 	static const char *names[] = {
@@ -6867,18 +7213,18 @@ show_format_progress(PmApp *app, unsigned stage, unsigned percent)
 		"Zmniejszanie granic partycji",
 		"Ponowny odczyt i aktualizacja wolnego miejsca"
 	};
-	char label[192];
 
 	if (stage >= G_N_ELEMENTS(names) || percent > 99 || !app->progress_bar)
 		return;
-	app->move_progress_active = TRUE;
+	app->move_progress_active = FALSE;
+	app->format_progress_active = TRUE;
 	gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(app->progress_bar),
 	    percent / 100.0);
-	snprintf(label, sizeof label, "%s — %s (%u%%)",
+	snprintf(app->progress_base, sizeof app->progress_base, "%s — %s (%u%%)",
 	    stage >= PM_SHRINK_CHECK ? "SHRINK" : "FORMAT",
 	    pm_tr(names[stage]), percent);
-	if (app->progress_label)
-		gtk_label_set_text(GTK_LABEL(app->progress_label), label);
+	app->progress_last_sec = -1;
+	app_progress_refresh_label(app);
 }
 
 static void
@@ -6902,7 +7248,7 @@ app_scan_move_progress(PmApp *app, const char *buf, size_t len)
 				"Weryfikacja danych", "Aktualizacja geometrii",
 				"Końcowa kontrola geometrii"
 			};
-			char label[128];
+			char label[320];
 			unsigned fmt, pct;
 			int stage = PM_MOVE_COPY;
 			gint64 now;
@@ -6911,6 +7257,8 @@ app_scan_move_progress(PmApp *app, const char *buf, size_t len)
 			app->move_line[app->move_line_len] = '\0';
 			if (sscanf(app->move_line, "PMFORMAT %u %u", &fmt, &pct) == 2)
 				show_format_progress(app, fmt, pct);
+			else if (strncmp(app->move_line, "PMHEARTBEAT ", 12) == 0)
+				show_heartbeat_progress(app, app->move_line);
 			else if (sscanf(app->move_line, "PMMOVE %llu %llu %d", &done,
 			    &total, &stage) >= 2 && total != 0 && done <= total &&
 			    stage >= 0 && stage <= PM_MOVE_FINISH &&
@@ -6935,13 +7283,23 @@ app_scan_move_progress(PmApp *app, const char *buf, size_t len)
 					percent = 99;
 				gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(
 				    app->progress_bar), percent / 100);
+				const PmDisk *cur = app_current_disk(app);
+				const char *lr_pfx = (cur != NULL &&
+				    pm_plan_has_left_resize(cur, &app->plan)) ?
+				    pm_tr("RESIZE w lewo — etap 1/2: przenoszenie i weryfikacja danych (MOVE)") :
+				    NULL;
 				if (rate > 0 && (stage == PM_MOVE_COPY ||
 				    stage == PM_MOVE_VERIFY))
 					snprintf(label, sizeof label,
-					    "%s: %.1f%% (%.1f MiB/s)", pm_tr(names[stage]),
-					    percent, rate);
+					    lr_pfx != NULL ? "%s\n%s: %.1f%% (%.1f MiB/s)" :
+					    "%s%s: %.1f%% (%.1f MiB/s)",
+					    lr_pfx != NULL ? lr_pfx : "",
+					    pm_tr(names[stage]), percent, rate);
 				else
-					snprintf(label, sizeof label, "%s: %.1f%%",
+					snprintf(label, sizeof label,
+					    lr_pfx != NULL ? "%s\n%s: %.1f%%" :
+					    "%s%s: %.1f%%",
+					    lr_pfx != NULL ? lr_pfx : "",
 					    pm_tr(names[stage]), percent);
 				if (app->progress_label != NULL)
 					gtk_label_set_text(GTK_LABEL(
@@ -7028,15 +7386,15 @@ app_scan_auth_output(PmApp *app, const char *buf, size_t len)
 						    SIGTERM);
 				} else {
 					app->auth_password_sent = 1;
-					if (app->progress_label != NULL)
-						gtk_label_set_text(
-						    GTK_LABEL(app->
-						    progress_label),
-						    "Hasło przekazane. "
-						    "Trwa wykonywanie "
-						    "planu przez "
-						    "uprzywilejowany "
-						    "backend…");
+					app->progress_start_usec =
+					    g_get_monotonic_time();
+					app->progress_last_sec = -1;
+					snprintf(app->progress_base,
+					    sizeof app->progress_base, "%s",
+					    pm_tr("Hasło przekazane. "
+					    "Trwa wykonywanie planu przez "
+					    "uprzywilejowany backend…"));
+					app_progress_refresh_label(app);
 				}
 				explicit_bzero(line, sizeof line);
 				app_clear_password(app);
@@ -7260,8 +7618,19 @@ pulse_progress(gpointer data)
 
 	if (fmt > 0)
 		show_format_progress(app, (fmt - 1) / 100, (fmt - 1) % 100);
-	if (app->progress_bar != NULL && !app->move_progress_active)
+	if (app->progress_bar != NULL && !app->move_progress_active &&
+	    !app->format_progress_active)
 		gtk_progress_bar_pulse(GTK_PROGRESS_BAR(app->progress_bar));
+	if (app->progress_label != NULL && !app->move_progress_active &&
+	    app->progress_start_usec > 0) {
+		gint64 now = g_get_monotonic_time();
+		gint64 sec = now > app->progress_start_usec ?
+		    (now - app->progress_start_usec) / 1000000 : 0;
+		if (sec != app->progress_last_sec) {
+			app->progress_last_sec = sec;
+			app_progress_refresh_label(app);
+		}
+	}
 	return G_SOURCE_CONTINUE;
 }
 
@@ -7857,7 +8226,9 @@ app_apply_plan(PmApp *app, int confirm, int show_info)
 	    "responsywny.");
 	gtk_window_set_title(GTK_WINDOW(app->progress_dialog),
 	    "Wykonywanie planu");
-	gtk_window_set_deletable(GTK_WINDOW(app->progress_dialog), FALSE);
+	if (app->progress_title_label != NULL)
+		gtk_label_set_text(GTK_LABEL(app->progress_title_label),
+		    "Wykonywanie planu");
 	app_update_ops_sensitivity(app);
 	app_update_plan_bar(app);
 	app_set_status(app, "Wykonywanie planu na obrazie w tle…");

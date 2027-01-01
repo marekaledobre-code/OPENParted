@@ -14,6 +14,8 @@ enum pm_format_stage {
 };
 typedef void (*PmFormatProgress)(unsigned, unsigned, void *);
 void pm_format_set_progress(PmFormatProgress, void *);
+typedef void (*PmToolHeartbeat)(uint64_t elapsed_sec, const char *tool, void *arg);
+void pm_tool_set_heartbeat(PmToolHeartbeat, void *);
 void pm_format_progress(unsigned, unsigned);
 
 /*
@@ -122,6 +124,8 @@ int pm_exfat_grow_guarded(const char *path, uint64_t offset, uint64_t new_bytes,
 int pm_external_grow_guarded(const char *path, const char *fs, uint64_t new_bytes,
     uint32_t ss, int image_backend, int (*guard)(void *, char *, size_t),
     void *data, char *err, size_t errlen);
+int pm_external_grow_check(const char *path, const char *fs, uint64_t new_bytes,
+    int image_backend, char *err, size_t errlen);
 int pm_ffsv1_shrink_guarded(const char *path, uint64_t old_bytes,
     uint64_t new_bytes, uint32_t ss, int image_backend,
     int (*guard)(void *, char *, size_t), void *data, char *err,

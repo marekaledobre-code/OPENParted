@@ -793,6 +793,24 @@ updjcg(int cylno, time_t modtime, int fsi, int fso, unsigned int Nflag)
  * system, so that's the one being used.
  */
 static void
+check_csum_bounds(void)
+{
+	ufs2_daddr_t new_csaddr, cs_frags;
+
+	if (howmany(sblock.fs_cssize, sblock.fs_fsize) ==
+	    howmany(osblock.fs_cssize, osblock.fs_fsize))
+		return;
+	if (sblock.fs_ncg - osblock.fs_ncg < 2)
+		errx(2, "panic: not enough space");
+	new_csaddr = cgdmin(&sblock, osblock.fs_ncg);
+	cs_frags = howmany(sblock.fs_cssize, sblock.fs_fsize);
+	if (new_csaddr + cs_frags > sblock.fs_size ||
+	    dtog(&sblock, new_csaddr + cs_frags) > dtog(&sblock, new_csaddr))
+		errx(2, "cylinder group summary (%jd frags) exceeds cylinder group %d boundary",
+		    (intmax_t)cs_frags, (int)dtog(&sblock, new_csaddr));
+}
+
+static void
 updcsloc(time_t modtime, int fsi, int fso, unsigned int Nflag)
 {
 	DBG_FUNC("updcsloc")
@@ -864,8 +882,7 @@ updcsloc(time_t modtime, int fsi, int fso, unsigned int Nflag)
 	 * clusters a lot easier.
 	 */
 	DBG_TRC;
-	if (sblock.fs_ncg - osblock.fs_ncg < 2)
-		errx(2, "panic: not enough space");
+	check_csum_bounds();
 
 	/*
 	 * Point "d" to the first fragment not used by the cylinder
@@ -1374,7 +1391,9 @@ main(int argc, char **argv)
 	 */
 	{
 		struct stat _st;
-		if (fstat(fsi, &_st) == 0 && S_ISREG(_st.st_mode))
+		if (Nflag && size != 0)
+			mediasize = (off_t)size;
+		else if (fstat(fsi, &_st) == 0 && S_ISREG(_st.st_mode))
 			mediasize = _st.st_size;
 		else if (size != 0)
 			mediasize = (off_t)size;
@@ -1526,14 +1545,16 @@ main(int argc, char **argv)
 	/*
 	 * Try to access our new last block in the file system.
 	 */
-	testbuf = malloc(sblock.fs_fsize);
-	if (testbuf == NULL)
-		err(3, "malloc");
-	rdfs((ufs2_daddr_t)((size - sblock.fs_fsize) / DEV_BSIZE),
-	    sblock.fs_fsize, testbuf, fsi);
-	wtfs((ufs2_daddr_t)((size - sblock.fs_fsize) / DEV_BSIZE),
-	    sblock.fs_fsize, testbuf, fso, Nflag);
-	free(testbuf);
+	if (!Nflag) {
+		testbuf = malloc(sblock.fs_fsize);
+		if (testbuf == NULL)
+			err(3, "malloc");
+		rdfs((ufs2_daddr_t)((size - sblock.fs_fsize) / DEV_BSIZE),
+		    sblock.fs_fsize, testbuf, fsi);
+		wtfs((ufs2_daddr_t)((size - sblock.fs_fsize) / DEV_BSIZE),
+		    sblock.fs_fsize, testbuf, fso, Nflag);
+		free(testbuf);
+	}
 
 	/*
 	 * Now calculate new superblock values and check for reasonable
@@ -1584,6 +1605,7 @@ main(int argc, char **argv)
 
 	if (osblock.fs_size >= sblock.fs_size)
 		errx(3, "not enough new space");
+	check_csum_bounds();
 
 	DBG_PRINT0("sblock calculated\n");
 
